@@ -1,0 +1,179 @@
+{
+  "entities": {
+    "FinanceSnapshot": {
+      "title": "FinanceSnapshot",
+      "description": "Estado financeiro pessoal completo vinculado exclusivamente ao UID do usuário autenticado.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID do usuário dono do documento.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "version": {
+          "type": "integer",
+          "description": "Versão do esquema de dados do app Finanças (2)."
+        },
+        "categorySchemaVersion": {
+          "type": "integer",
+          "description": "Versão da árvore de categorias (3)."
+        },
+        "clientUpdatedAt": {
+          "type": "integer",
+          "description": "Timestamp epoch em milissegundos para resolução determinística de conflitos offline/online."
+        },
+        "resetAt": {
+          "type": "integer",
+          "description": "Timestamp epoch em milissegundos da última limpeza explícita (Zona de Perigo APAGAR)."
+        },
+        "primaryBankAccountId": {
+          "type": "string",
+          "description": "ID da conta bancária principal.",
+          "maxLength": 128
+        },
+        "theme": {
+          "type": "string",
+          "description": "Preferência de tema visual.",
+          "enum": ["light", "dark", "system"]
+        },
+        "interfaceSize": {
+          "type": "string",
+          "description": "Preferência de tamanho da interface.",
+          "enum": ["standard", "enlarged", "large"]
+        },
+        "overdraft": {
+          "type": "object",
+          "description": "Limite e valor utilizado do cheque especial."
+        },
+        "categoryBreakdowns": {
+          "type": "object",
+          "description": "Agrupamentos históricos de categorias."
+        },
+        "monthlySummary": {
+          "type": "array",
+          "description": "Resumos mensais importados ou consolidados (máx. 600)."
+        },
+        "archivedCategories": {
+          "type": "array",
+          "description": "Categorias arquivadas pela migração (máx. 200)."
+        },
+        "transactions": {
+          "type": "array",
+          "description": "Lançamentos de despesas e receitas (máx. 5000)."
+        },
+        "categories": {
+          "type": "array",
+          "description": "Árvore de categorias e subcategorias (máx. 250)."
+        },
+        "people": {
+          "type": "array",
+          "description": "Nomes de pessoas para despesas divididas (máx. 300)."
+        },
+        "monthlyBudgets": {
+          "type": "array",
+          "description": "Limites mensais por categoria (máx. 1000)."
+        },
+        "goals": {
+          "type": "array",
+          "description": "Metas e reserva de emergência (máx. 200)."
+        },
+        "investmentAccounts": {
+          "type": "array",
+          "description": "Ativos e investimentos cadastrados (máx. 300)."
+        },
+        "investmentHistory": {
+          "type": "array",
+          "description": "Histórico de aportes, resgates e rendimentos (máx. 2000)."
+        },
+        "banks": {
+          "type": "array",
+          "description": "Instituições financeiras cadastradas (máx. 150)."
+        },
+        "bankAccounts": {
+          "type": "array",
+          "description": "Contas bancárias cadastradas (máx. 150)."
+        },
+        "activityLog": {
+          "type": "array",
+          "description": "Registro das últimas 50 atividades no app (máx. 50)."
+        },
+        "payments": {
+          "type": "array",
+          "description": "Contas e faturas a pagar (máx. 1000)."
+        },
+        "receivables": {
+          "type": "array",
+          "description": "Valores a receber e reembolsos (máx. 1000)."
+        },
+        "recurringExpenses": {
+          "type": "array",
+          "description": "Despesas e assinaturas recorrentes (máx. 500)."
+        },
+        "installments": {
+          "type": "array",
+          "description": "Parcelamentos futuros (máx. 500)."
+        },
+        "balances": {
+          "type": "array",
+          "description": "Saldos manuais de carteira e cofrinho (máx. 100)."
+        },
+        "creditLimits": {
+          "type": "array",
+          "description": "Cartões de crédito e seus limites (máx. 100)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp do servidor na criação do documento."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp do servidor na última atualização."
+        }
+      },
+      "required": [
+        "ownerId",
+        "version",
+        "categorySchemaVersion",
+        "clientUpdatedAt",
+        "resetAt",
+        "primaryBankAccountId",
+        "theme",
+        "interfaceSize",
+        "overdraft",
+        "categoryBreakdowns",
+        "monthlySummary",
+        "archivedCategories",
+        "transactions",
+        "categories",
+        "people",
+        "monthlyBudgets",
+        "goals",
+        "investmentAccounts",
+        "investmentHistory",
+        "banks",
+        "bankAccounts",
+        "activityLog",
+        "payments",
+        "receivables",
+        "recurringExpenses",
+        "installments",
+        "balances",
+        "creditLimits",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/financeData/current": {
+      "schema": {
+        "$ref": "#/entities/FinanceSnapshot"
+      },
+      "description": "Snapshot financeiro privado do usuário autenticado, sincronizado em tempo real entre dispositivos."
+    }
+  }
+}

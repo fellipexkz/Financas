@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#173837">
+    <meta name="description" content="Controle simples para gastos, pagamentos e saldos pessoais.">
+    <title>Finanças — seu controle pessoal</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Roboto+Flex:opsz,wght,XOPQ,XTRA,YOPQ,YTDE,YTFI,YTLC,YTUC@8..144,100..1000,96,468,79,-203,738,514,712&display=swap" rel="stylesheet">
+    <script src="https://kit.fontawesome.com/cb385bcd29.js" crossorigin="anonymous"></script>
+    <link rel="stylesheet" href="styles.css">
+    <script defer src="data.js"></script>
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar">
+        <a class="brand" href="#" aria-label="Finanças, visão geral" data-page="overview">
+          <span class="brand-mark" aria-hidden="true">
+            <i class="fa-solid fa-wallet app-icon"></i>
+          </span>
+          <span class="brand-copy"><strong>Finanças</strong><small>controle pessoal</small></span>
+        </a>
+
+        <nav class="main-nav" aria-label="Navegação principal">
+          <button class="nav-item active" data-page="overview">
+            <i class="fa-solid fa-table-cells-large app-icon" aria-hidden="true"></i>
+            <span>Visão geral</span>
+          </button>
+          <button class="nav-item" data-page="expenses">
+            <i class="fa-solid fa-receipt app-icon" aria-hidden="true"></i>
+            <span>Gastos e receitas</span>
+          </button>
+          <button class="nav-item" data-page="investments">
+            <i class="fa-solid fa-chart-line app-icon" aria-hidden="true"></i>
+            <span>Investimentos</span>
+          </button>
+          <button class="nav-item" data-page="planning">
+            <i class="fa-solid fa-calendar-check app-icon" aria-hidden="true"></i>
+            <span>Planejamento</span>
+          </button>
+          <button class="nav-item" data-page="commitments">
+            <i class="fa-solid fa-calendar-days app-icon" aria-hidden="true"></i>
+            <span>Compromissos</span>
+            <span class="nav-count" id="nav-payment-count">6</span>
+          </button>
+          <button class="nav-item" data-page="balances">
+            <i class="fa-solid fa-building-columns app-icon" aria-hidden="true"></i>
+            <span>Contas e cartões</span>
+          </button>
+          <button class="nav-item" data-page="settings">
+            <i class="fa-solid fa-gear app-icon" aria-hidden="true"></i>
+            <span>Configurações</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-bottom">
+          <div class="sync-status"><span class="sync-dot"></span><span id="save-status">Banco local do app</span></div>
+        </div>
+      </aside>
+
+      <div class="workspace">
+        <header class="topbar">
+          <button class="icon-button menu-toggle" id="menu-toggle" aria-label="Abrir menu">
+            <i class="fa-solid fa-bars app-icon" aria-hidden="true"></i>
+          </button>
+          <div class="topbar-title">
+            <p class="eyebrow" id="page-eyebrow">SEU RESUMO FINANCEIRO</p>
+            <h1 id="page-title">Visão geral</h1>
+          </div>
+          <div class="topbar-actions">
+            <button class="button button-light quick-add-income" data-action="quick-add-income" aria-label="Adicionar receita">
+              <i class="fa-solid fa-arrow-up-long app-icon" aria-hidden="true"></i>
+              <span>Receita</span>
+            </button>
+            <button class="button button-primary quick-add-expense" data-action="quick-add-expense" aria-label="Adicionar despesa">
+              <i class="fa-solid fa-arrow-down-long app-icon" aria-hidden="true"></i>
+              <span>Despesa</span>
+            </button>
+          </div>
+        </header>
+
+        <main id="main-content" class="workspace-content" tabindex="-1"><div class="empty-inline">Abrindo o banco local do app…</div></main>
+        <footer class="page-footer">Seu app salva os dados em um banco local neste navegador.</footer>
+      </div>
+    </div>
+
+    <div id="modal-root"></div>
+    <dialog id="mini-invoice" aria-labelledby="mini-invoice-title" aria-describedby="mini-invoice-subtitle">
+      <header class="modal-head">
+        <div><h2 id="mini-invoice-title">Mini Fatura</h2><p id="mini-invoice-subtitle"></p></div>
+        <form method="dialog"><button class="modal-close" aria-label="Fechar mini fatura" autofocus><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form>
+      </header>
+      <div id="mini-invoice-body"></div>
+    </dialog>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <input id="backup-file" type="file" accept="application/json,.json" hidden>
+  </body>
+</html>

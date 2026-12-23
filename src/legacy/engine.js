@@ -1,0 +1,3912 @@
+export function mountFinancasApp(cloudBridge) {
+  "use strict";
+
+  const uid = cloudBridge.uid;
+  const STORAGE_KEY = "financas-pessoais-v1:" + uid;
+  const CATEGORY_MIGRATION_BACKUP_KEY = "financas-category-migration-backup-v1:" + uid;
+  const DATABASE_NAME = "financas-pessoais";
+  const DATABASE_STORE = "app-state";
+  const DATABASE_KEY = "principal:" + uid;
+  const seed = cloudBridge.seed;
+  const lifecycle = new AbortController();
+  const { signal } = lifecycle;
+  let disposed = false;
+  let unsubscribeRemote = null;
+  let remoteDocExists = false;
+  let localResetTimestamp = 0;
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+  const clone = (value) => JSON.parse(JSON.stringify(value));
+  const currency = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
+  const fullMonth = new Intl.DateTimeFormat("pt-BR", { month: "long", year: "numeric" });
+  const shortMonth = new Intl.DateTimeFormat("pt-BR", { month: "short" });
+  const fullDate = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "short", year: "numeric" });
+  const activityDateTime = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+
+  let data = clone(seed);
+  let storageMode = "indexeddb";
+  let appReady = false;
+
+  let toastTimer = 0;
+  let saveQueue = Promise.resolve();
+  let lastStorageTimestamp = 0;
+  let onboardingStep = 1;
+  let onboardingValues = {};
+  const systemThemeQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
+  let view = {
+    page: "overview",
+    month: periodOf(localToday()),
+    expenseMonth: periodOf(localToday()),
+    expenseSearch: "",
+    expenseGroup: "todos",
+    expenseCategory: "todas",
+    expenseBank: "todos",
+    expenseKind: "todos",
+    selectedTransactions: [],
+    bulkCategory: "",
+    commitmentTab: "payments",
+    commitmentMonth: addMonths(periodOf(localToday()), 1),
+    invoiceHistoryMonth: periodOf(localToday()),
+    receivableFilter: "pending",
+    planMonth: addMonths(periodOf(localToday()), 1),
+    cardFilter: "todos",
+    showCardTable: false,
+    purchaseAmount: "",
+    purchaseInstallments: "1",
+    mascotMessage: 0
+  };
+
+  const pageInfo = {
+    overview: ["SEU RESUMO FINANCEIRO", "Visão geral"],
+    expenses: ["ENTRADAS E SAÍDAS", "Gastos e receitas"],
+    investments: ["PATRIMÔNIO E RESERVAS", "Investimentos"],
+    planning: ["METAS E PREVISÕES", "Planejamento"],
+    commitments: ["O QUE VEM PELA FRENTE", "Compromissos"],
+    balances: ["SALDOS E CRÉDITO", "Contas e cartões"],
+    settings: ["PREFERÊNCIAS E DADOS", "Configurações"]
+  };
+
+  function openLocalDatabase() {
+    return new Promise((resolve, reject) => {
+      if (!window.indexedDB) return reject(new Error("IndexedDB indisponível"));
+      const request = window.indexedDB.open(DATABASE_NAME, 1);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(DATABASE_STORE)) db.createObjectStore(DATABASE_STORE);
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error("Falha ao abrir banco local"));
+      request.onblocked = () => reject(new Error("Banco local bloqueado por outra aba"));
+    });
+  }
+
+  async function readLocalDatabase(key = DATABASE_KEY) {
+    const db = await openLocalDatabase();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(DATABASE_STORE, "readonly");
+      const request = transaction.objectStore(DATABASE_STORE).get(key);
+      request.onsuccess = () => { const value = request.result || null; db.close(); resolve(value); };
+      request.onerror = () => { const error = request.error; db.close(); reject(error || new Error("Falha ao ler banco local")); };
+      transaction.onabort = () => { db.close(); reject(transaction.error || new Error("Leitura cancelada")); };
+    });
+  }
+
+  async function writeLocalDatabase(value, key = DATABASE_KEY) {
+    const db = await openLocalDatabase();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(DATABASE_STORE, "readwrite");
+      transaction.objectStore(DATABASE_STORE).put(value, key);
+      transaction.oncomplete = () => { db.close(); resolve(); };
+      transaction.onerror = () => { const error = transaction.error; db.close(); reject(error || new Error("Falha ao gravar banco local")); };
+      transaction.onabort = () => { db.close(); reject(transaction.error || new Error("Gravação cancelada")); };
+    });
+  }
+
+  function validSavedData(value) {
+    if (value?.investmentHistory != null && !Array.isArray(value.investmentHistory)) return false;
+    const legacyCollections = ["monthlySummary", "transactions", "payments", "receivables", "installments", "balances", "creditLimits"];
+    const currentCollections = ["monthlySummary", "transactions", "categories", "people", "monthlyBudgets", "goals", "investmentAccounts", "banks", "bankAccounts", "payments", "receivables", "recurringExpenses", "installments", "balances", "creditLimits", "activityLog"];
+    if (!value || ![1, seed.version].includes(value.version)) return false;
+    if (!(value.version === seed.version ? currentCollections : legacyCollections).every((key) => Array.isArray(value[key]))) return false;
+    if (value.version !== seed.version) return true;
+    return Boolean(value.categoryBreakdowns && typeof value.categoryBreakdowns === "object" && !Array.isArray(value.categoryBreakdowns)
+      && value.overdraft && typeof value.overdraft === "object" && !Array.isArray(value.overdraft)
+      && typeof value.primaryBankAccountId === "string"
+      && ["light", "dark", "system"].includes(value.theme)
+      && ["standard", "enlarged", "large"].includes(value.interfaceSize));
+  }
+
+  function mergeSavedData(value) {
+    if (value.version === seed.version) {
+      const exact = clone(value);
+      exact.investmentHistory ??= [];
+      delete exact._storageUpdatedAt;
+      delete exact.exportedAt;
+      return exact;
+    }
+    const merged = { ...clone(seed), ...clone(value), categorySchemaVersion: value.categorySchemaVersion || 1 };
+    merged.categories = Array.isArray(merged.categories) && merged.categories.length ? merged.categories : clone(seed.categories);
+    const knownCategoryIds = new Set(merged.categories.map((item) => item.id));
+    merged.categories = [...clone(seed.categories.filter((item) => !knownCategoryIds.has(item.id))), ...merged.categories];
+    merged.monthlyBudgets = Array.isArray(merged.monthlyBudgets) ? merged.monthlyBudgets : [];
+    merged.goals = Array.isArray(merged.goals) ? merged.goals : [];
+    merged.recurringExpenses = Array.isArray(merged.recurringExpenses) ? merged.recurringExpenses : [];
+    merged.people = Array.isArray(merged.people) ? clone(merged.people) : [];
+    merged.investmentAccounts = Array.isArray(merged.investmentAccounts) ? merged.investmentAccounts : [];
+    merged.transactions = Array.isArray(merged.transactions) ? merged.transactions : clone(seed.transactions);
+    merged.overdraft = merged.overdraft || clone(seed.overdraft);
+    merged.banks = Array.isArray(value.banks) ? clone(value.banks) : [];
+    for (const defaultBank of seed.banks) {
+      if (!merged.banks.some((bank) => bankKey(bank.name) === bankKey(defaultBank.name))) {
+        merged.banks.push(clone(defaultBank));
+      }
+    }
+    merged.bankAccounts = Array.isArray(value.bankAccounts) ? clone(value.bankAccounts) : clone(seed.bankAccounts);
+    const addBankIfMissing = (name, requestedId = "") => {
+      const match = merged.banks.find((bank) => bankKey(bank.name) === bankKey(name));
+      if (match) return match;
+      const bank = { id: requestedId || id("bank"), name: String(name || "Banco").trim() };
+      merged.banks.push(bank);
+      return bank;
+    };
+    merged.creditLimits = merged.creditLimits.map((item) => {
+      const defaults = seed.creditLimits.find((base) => base.id === item.id) || {};
+      const mergedCard = { ...defaults, ...item };
+      const bank = merged.banks.find((entry) => entry.id === mergedCard.bankId) || addBankIfMissing(mergedCard.name, mergedCard.bankId);
+      return { ...mergedCard, bankId: bank.id };
+    });
+    merged.bankAccounts = merged.bankAccounts.map((account) => {
+      const bank = merged.banks.find((entry) => entry.id === account.bankId) || (account.bankName ? addBankIfMissing(account.bankName) : null);
+      return { ...account, bankId: bank?.id || "" };
+    });
+    merged.primaryBankAccountId = merged.bankAccounts.some((account) => account.id === value.primaryBankAccountId)
+      ? value.primaryBankAccountId
+      : merged.bankAccounts.find((account) => account.isPrimary)?.id || "";
+    merged.bankAccounts = merged.bankAccounts.map((account) => ({ ...account, isPrimary: account.id === merged.primaryBankAccountId }));
+    const findBankFor = (name) => merged.banks.find((bank) => bankKey(bank.name) === bankKey(name));
+    merged.transactions = merged.transactions.map((item) => ({ ...item, bankId: item.bankId || findBankFor(item.account)?.id || "" }));
+    merged.payments = merged.payments.map((item) => ({ ...item, bankId: item.bankId || findBankFor(item.account)?.id || "" }));
+    merged.installments = merged.installments.map((item) => ({ ...item, bankId: item.bankId || findBankFor(item.account)?.id || "" }));
+    merged.investmentAccounts = merged.investmentAccounts.map((item) => {
+      const bank = merged.banks.find((entry) => entry.id === item.institutionId)
+        || findBankFor(item.institution)
+        || (item.institution ? addBankIfMissing(item.institution, item.institutionId) : null);
+      return { ...item, institutionId: bank?.id || "" };
+    });
+    merged.theme = ["light", "dark", "system"].includes(value.theme) ? value.theme : "system";
+    merged.interfaceSize = ["standard", "enlarged", "large"].includes(value.interfaceSize) ? value.interfaceSize : "enlarged";
+    merged.activityLog = Array.isArray(value.activityLog) ? clone(value.activityLog).slice(0, 50) : [];
+    merged.people = Array.isArray(value.people) ? clone(value.people) : [];
+    merged.version = seed.version;
+    delete merged._storageUpdatedAt;
+    delete merged.exportedAt;
+    return merged;
+  }
+
+  function normalizedText(value) {
+    return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
+  }
+
+  function categoryForMigration(item) {
+    const text = normalizedText(item.description || item.name);
+    const rules = [
+      ["subscriptions", /\b(spotify|chatgpt|netflix|prime video|youtube premium|assinaturas?|tim|internet|ifood club)\b/],
+      ["shopping", /\b(compras?|amazon|shopee|shein|magalu|mercado ?livre|ml|roupas?|camisas?|celular|relogio|monitor|teclado|cooler|tanquinho)\b/],
+      ["food", /\b(supermercado|mercado(?! pago)|atacadao|mateus|ifood|restaurante|pizza|lanche|comida|alimentacao|padaria|acougue)\b/],
+      ["transport", /\b(uber|99pop|99 taxi|passagem|onibus|combustivel|gasolina|transporte|corrida)\b/],
+      ["health", /\b(farmacia|remedio|saude|academia|clinica|consulta|hospital|oculos)\b/],
+      ["education", /\b(escola|faculdade|curso|livro|educacao)\b/],
+      ["housing", /\b(aluguel|condominio|energia|eletricidade|agua|luz|moradia)\b/],
+      ["leisure", /\b(cinema|jogo|steam|lazer|show|ingresso)\b/],
+      ["services", /\b(servicos?|manutencao|conserto|cabeleireiro|barbearia|barbeiro)\b/]
+    ];
+    return rules.find(([, pattern]) => pattern.test(text))?.[0] || "uncategorized";
+  }
+
+  async function backupBeforeCategoryMigration(source) {
+    const backupKey = `${CATEGORY_MIGRATION_BACKUP_KEY}-${Date.now()}`;
+    const backup = {
+      schema: 1,
+      createdAt: new Date().toISOString(),
+      backupKey,
+      reason: "Snapshot anterior à migração da árvore de categorias.",
+      data: clone(source)
+    };
+    let saved = false;
+    try { await writeLocalDatabase(backup, backupKey); saved = true; } catch (error) { /* Tenta a cópia local. */ }
+    if (!saved) {
+      try { localStorage.setItem(backupKey, JSON.stringify(backup)); saved = true; } catch (error) { /* Sem um snapshot não se deve migrar os dados. */ }
+    }
+    if (!saved) throw new Error("Não foi possível criar o backup interno anterior à migração de categorias.");
+
+  }
+
+
+  function legacyGroup(value) {
+    return ["essential", "lifestyle", "essenciais", "estilo de vida"].includes(normalizedText(value).replace(/[-_]/g, " "));
+  }
+
+  async function migrateCategoryTree(source, original) {
+    const roots = seed.categories;
+    const names = new Map(roots.map(item => [normalizedText(item.name), item.id]));
+    const known = new Map(roots.map(item => [item.id, item.id]));
+    const archived = new Map((source.archivedCategories || []).map(item => [item.id, item]));
+    const children = [];
+    const broad = new Set();
+    for (const item of source.categories) {
+      if (known.has(item.id)) continue;
+      const same = names.get(normalizedText(item.name));
+      if (legacyGroup(item.id) || legacyGroup(item.name) || same) {
+        archived.set(item.id, item);
+        if (same) known.set(item.id, same);
+        else broad.add(item.id);
+        continue;
+      }
+      // Categorias pessoais continuam selecionáveis dentro da árvore nativa.
+      const parent = roots.find(root => root.id === item.parentId) || roots.find(root => root.id === "other");
+      children.push({ ...item, parentId: parent.id });
+      known.set(item.id, item.id);
+    }
+    const categories = roots.flatMap(root => [clone(root), ...children.filter(item => item.parentId === root.id)]);
+    const expenses = [...source.transactions.filter(item => item.type === "expense"), ...source.recurringExpenses];
+    const limits = [...source.monthlyBudgets, ...source.goals];
+    const needsMapping = key => key && known.get(key) !== key;
+    if (source.categorySchemaVersion === seed.categorySchemaVersion &&
+      JSON.stringify(source.categories) === JSON.stringify(categories) &&
+      !expenses.some(item => needsMapping(item.category)) && !limits.some(item => needsMapping(item.categoryId))) return false;
+
+    await backupBeforeCategoryMigration(original);
+    function mapReference(item, field) {
+      const old = item[field];
+      if (!needsMapping(old)) return;
+      const label = archived.get(old)?.name || old;
+      item.legacyCategoryId ??= old;
+      item.legacyCategoryName ??= label;
+      if (field === "category") {
+        item.originalCategory ??= old;
+        item.originalCategoryName ??= label;
+      }
+      const match = known.get(old) || names.get(normalizedText(label));
+      const infer = field === "category" && (broad.has(old) || legacyGroup(old));
+      item[field] = match || (infer ? categoryForMigration(item) : "uncategorized");
+    }
+    expenses.forEach(item => mapReference(item, "category"));
+    limits.forEach(item => mapReference(item, "categoryId"));
+    source.categories = categories;
+    source.archivedCategories = [...archived.values()];
+    source.categorySchemaVersion = seed.categorySchemaVersion;
+    return true;
+  }
+
+  async function writeLocalCacheOnly(restored, stamp) {
+    const snapshot = { ...clone(restored), _storageUpdatedAt: stamp };
+    const serialized = JSON.stringify(snapshot);
+    let indexedSaved = false;
+    let localSaved = false;
+    try { await writeLocalDatabase(snapshot); indexedSaved = true; } catch (error) { indexedSaved = false; }
+    try { localStorage.setItem(STORAGE_KEY, serialized); localSaved = true; } catch (error) { localSaved = false; }
+    storageMode = indexedSaved ? "indexeddb" : localSaved ? "localStorage" : "memory";
+  }
+
+  async function loadLocalCache() {
+    let indexed = null;
+    let legacy = null;
+    let unreadable = false;
+    try { indexed = await readLocalDatabase(); } catch (error) { unreadable = Boolean(window.indexedDB); }
+    try {
+      const serialized = localStorage.getItem(STORAGE_KEY);
+      legacy = serialized ? JSON.parse(serialized) : null;
+    } catch (error) { unreadable = true; }
+
+    const indexedValid = validSavedData(indexed);
+    const localValid = validSavedData(legacy);
+    if (indexedValid || localValid) {
+      const indexedStamp = Number(indexed?._storageUpdatedAt || 0);
+      const localStamp = Number(legacy?._storageUpdatedAt || 0);
+      const useLocal = localValid && (!indexedValid || localStamp > indexedStamp);
+      const selected = useLocal ? legacy : indexed;
+      const restored = mergeSavedData(selected);
+      const migrated = await migrateCategoryTree(restored, selected);
+      const stamp = migrated ? Math.max(nextStorageTimestamp(), indexedStamp + 1, localStamp + 1) : Number(selected._storageUpdatedAt || nextStorageTimestamp());
+      lastStorageTimestamp = Math.max(lastStorageTimestamp, stamp);
+      const snapshot = { ...restored, _storageUpdatedAt: stamp };
+      let indexedSaved = !useLocal && indexedValid;
+      let localSaved = useLocal && localValid;
+      try { await writeLocalDatabase(snapshot); indexedSaved = true; } catch (error) { indexedSaved = false; }
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot)); localSaved = true; } catch (error) { localSaved = false; }
+      storageMode = indexedSaved ? "indexeddb" : localSaved ? "localStorage" : "memory";
+      if (migrated && !indexedSaved && !localSaved) throw new Error("Falha ao gravar a migração.");
+      return { restored, hasLocal: true, stamp };
+    }
+
+    if (unreadable || indexed != null || legacy != null) {
+      return { restored: clone(seed), hasLocal: false, stamp: 0 };
+    }
+    return { restored: clone(seed), hasLocal: false, stamp: 0 };
+  }
+
+  function nextStorageTimestamp() {
+    lastStorageTimestamp = Math.max(Date.now(), lastStorageTimestamp + 1);
+    return lastStorageTimestamp;
+  }
+
+  function setSyncLabel(state, text) {
+    if (disposed) return;
+    cloudBridge.onSyncState(state);
+    const status = $("#save-status");
+    if (status) status.textContent = text;
+  }
+
+  function persist(message = "Alterações salvas", activityEvent = null, persistOptions = {}) {
+    if (disposed) return Promise.resolve();
+    if (activityEvent) {
+      const event = { id: id("activity"), at: new Date().toISOString(), ...activityEvent };
+      data.activityLog = [event, ...(Array.isArray(data.activityLog) ? data.activityLog : [])].slice(0, 50);
+    }
+    const stamp = nextStorageTimestamp();
+    const resetAt = persistOptions.resetAt != null ? persistOptions.resetAt : localResetTimestamp;
+    const dataToSave = clone(data);
+    const snapshot = { ...dataToSave, _storageUpdatedAt: stamp };
+    const save = async () => {
+      if (disposed) return;
+      setSyncLabel("syncing", "Salvando…");
+      const serialized = JSON.stringify(snapshot);
+      let localOk = false;
+      try {
+        await writeLocalDatabase(snapshot);
+        storageMode = "indexeddb";
+        try { localStorage.setItem(STORAGE_KEY, serialized); } catch (error) { /* IndexedDB is the primary copy. */ }
+        localOk = true;
+      } catch (error) {
+        try {
+          localStorage.setItem(STORAGE_KEY, serialized);
+          storageMode = "localStorage";
+          localOk = true;
+        } catch (storageError) {
+          localOk = false;
+        }
+      }
+      if (!disposed) render();
+      if (persistOptions.skipCloud !== true) {
+        try {
+          await cloudBridge.saveRemote(dataToSave, stamp, { isCreate: !remoteDocExists, resetAt });
+          remoteDocExists = true;
+          setSyncLabel("synced", "Sincronizado na nuvem");
+        } catch (cloudError) {
+          console.error("Cloud sync write error:", cloudError);
+          setSyncLabel(localOk ? "offline" : "error", localOk ? "Salvo local · pendente" : "Falha ao salvar");
+          if (!localOk) {
+            showToast("Não consegui salvar. Baixe um backup para proteger suas alterações.", true);
+            return;
+          }
+          showToast(cloudError?.message?.includes("900 KB") ? cloudError.message : "Salvo localmente. A nuvem será atualizada quando a conexão voltar.", true);
+          return;
+        }
+      } else if (localOk) {
+        setSyncLabel("synced", "Sincronizado na nuvem");
+      }
+      if (message && !disposed) showToast(message);
+    };
+    const task = saveQueue.then(save, save);
+    saveQueue = task.catch(() => {});
+    return task;
+  }
+
+  function applyTheme() {
+    const theme = data.theme === "system" ? (systemThemeQuery?.matches ? "dark" : "light") : data.theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.interfaceSize = ["standard", "enlarged", "large"].includes(data.interfaceSize) ? data.interfaceSize : "enlarged";
+    const meta = $("meta[name='theme-color']");
+    if (meta) meta.content = theme === "dark" ? "#101715" : "#173837";
+  }
+
+  const onSystemThemeChange = () => { if (!disposed && appReady && data.theme === "system") { applyTheme(); render(); } };
+  systemThemeQuery?.addEventListener?.("change", onSystemThemeChange);
+
+  function round(value) {
+    return Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
+  }
+
+  function toCents(value) {
+    const amount = Number(value || 0);
+    return Number.isFinite(amount) ? Math.round((amount + Math.sign(amount) * Number.EPSILON) * 100) : 0;
+  }
+
+  function fromCents(value) {
+    return Number(value || 0) / 100;
+  }
+
+  function sumMoney(items, amountOf = (item) => item) {
+    return fromCents(items.reduce((sum, item) => sum + toCents(amountOf(item)), 0));
+  }
+
+  function money(value) {
+    return currency.format(round(value));
+  }
+
+  function parseAmount(value) {
+    let text = String(value ?? "").trim().replace(/\s|R\$/gi, "");
+    if (text.includes(",")) text = text.replace(/\./g, "").replace(",", ".");
+    const parsed = Number(text);
+    return Number.isFinite(parsed) ? round(parsed) : NaN;
+  }
+
+  function esc(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+  }
+
+  function id(prefix) {
+    return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  }
+
+  function localToday() {
+    const date = new Date();
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+
+  function fromISO(value) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ""));
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const date = new Date(year, month - 1, day, 12);
+    return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day ? date : null;
+  }
+
+  function validISODate(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ""))) return false;
+    const date = fromISO(value);
+    return Boolean(date && date.getFullYear() === Number(value.slice(0, 4))
+      && date.getMonth() + 1 === Number(value.slice(5, 7))
+      && date.getDate() === Number(value.slice(8, 10)));
+  }
+
+  function periodOf(date) {
+    return String(date || "").slice(0, 7);
+  }
+
+  function addMonths(period, amount) {
+    const [year, month] = period.split("-").map(Number);
+    const date = new Date(year, month - 1 + amount, 15, 12);
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+  }
+
+  function addDateMonths(value, amount, anchorDay = null) {
+    const date = fromISO(value);
+    if (!date) return "";
+    const target = new Date(date.getFullYear(), date.getMonth() + amount, 1, 12);
+    const day = Math.min(anchorDay || date.getDate(), new Date(target.getFullYear(), target.getMonth() + 1, 0, 12).getDate());
+    target.setDate(day);
+    return `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, "0")}-${String(target.getDate()).padStart(2, "0")}`;
+  }
+
+  function cardInvoiceDatesValid(card) {
+    if (!validISODate(card?.closingDate) || !validISODate(card?.dueDate) || card.dueDate < card.closingDate) return false;
+    return diffMonths(periodOf(card.closingDate), periodOf(card.dueDate)) <= 1;
+  }
+
+  function cardInvoiceCycle(card, purchaseDate) {
+    if (!validISODate(purchaseDate) || !cardInvoiceDatesValid(card)) return null;
+    const closingAnchor = fromISO(card.closingDate).getDate();
+    const dueAnchor = fromISO(card.dueDate).getDate();
+    let cycleOffset = 0;
+    const closingAt = (offset) => addDateMonths(card.closingDate, offset, closingAnchor);
+    const dueAt = (offset) => addDateMonths(card.dueDate, offset, dueAnchor);
+    while (purchaseDate > closingAt(cycleOffset) && cycleOffset < 36) cycleOffset += 1;
+    while (purchaseDate <= closingAt(cycleOffset - 1) && cycleOffset > -36) cycleOffset -= 1;
+    const closingDate = closingAt(cycleOffset);
+    if (!closingDate || purchaseDate > closingDate || purchaseDate <= closingAt(cycleOffset - 1)) return null;
+    return { closingDate, dueDate: dueAt(cycleOffset), projected: cycleOffset !== 0 };
+  }
+
+  function diffMonths(from, to) {
+    const [fromYear, fromMonth] = from.split("-").map(Number);
+    const [toYear, toMonth] = to.split("-").map(Number);
+    return (toYear - fromYear) * 12 + toMonth - fromMonth;
+  }
+
+  function monthText(period, capitalize = false) {
+    const date = fromISO(`${period}-15`);
+    if (!date) return "";
+    let label = fullMonth.format(date);
+    if (capitalize) label = label.charAt(0).toLocaleUpperCase("pt-BR") + label.slice(1);
+    return label;
+  }
+
+  function shortMonthText(period, includeYear = false) {
+    const date = fromISO(`${period}-15`);
+    if (!date) return "";
+    let month = shortMonth.format(date).replace(".", "");
+    if (includeYear) month += ` '${String(date.getFullYear()).slice(-2)}`;
+    return month;
+  }
+
+  function dateText(value) {
+    const date = fromISO(value);
+    return date ? fullDate.format(date).replace(" de ", " ") : "Sem data";
+  }
+
+  function periodsAvailable() {
+    const points = [
+      ...data.monthlySummary.map((item) => item.period),
+      ...data.transactions.flatMap((item) => [transactionPeriod(item), periodOf(item.invoiceDueDate)]),
+      ...data.payments.map((item) => periodOf(item.dueDate)),
+      ...data.recurringExpenses.filter((item) => item.active !== false).map((item) => periodOf(item.startDate)),
+      ...data.monthlyBudgets.map(item => item.period),
+      ...data.receivables.map(item => periodOf(item.dueDate)),
+      ...data.installments.filter(installmentEnd).flatMap(item => [item.firstDueMonth, installmentEnd(item)])
+    ].filter((period) => /^\d{4}-\d{2}$/.test(String(period || ""))).sort();
+    if (!points.length) return [periodOf(localToday())];
+    const start = points[0];
+    const end = points[points.length - 1];
+    return Array.from({ length: Math.max(1, diffMonths(start, end) + 1) }, (_, index) => addMonths(start, index));
+  }
+
+  function periodRange(start, end) {
+    if (!start || !end || end < start) return [];
+    return Array.from({ length: diffMonths(start, end) + 1 }, (_, index) => addMonths(start, index));
+  }
+
+  function periodOptions(selected, periods = periodsAvailable()) {
+    const values = [...new Set([...periods, selected].filter(Boolean))].sort();
+    return values.map((period) => `<option value="${esc(period)}" ${period === selected ? "selected" : ""}>${esc(monthText(period, true))}</option>`).join("");
+  }
+
+  function monthNavigationMarkup(period, target, label, periods = periodsAvailable()) {
+    const index = periods.indexOf(period);
+    return `<div class="month-navigation"><button class="month-navigation-arrow" type="button" data-period-step="-1" data-period-target="${target}" aria-label="Mês anterior" ${index <= 0 ? "disabled" : ""}>&lt;</button><div class="select-wrap"><select class="select-compact" id="${target}-month" aria-label="${label}">${periodOptions(period, periods)}</select></div><button class="month-navigation-arrow" type="button" data-period-step="1" data-period-target="${target}" aria-label="Próximo mês" ${index < 0 || index >= periods.length - 1 ? "disabled" : ""}>&gt;</button></div>`;
+  }
+
+  function monthBase(period) {
+    return data.monthlySummary.find((item) => item.period === period) || null;
+  }
+
+  function transactionPeriod(item) {
+    // A data de fechamento importada representa a fatura, não o dia da compra.
+    return periodOf(item.baseline && item.datePrecision === "cycle" && item.invoiceDueDate || item.date);
+  }
+
+  function transactionsIn(period) {
+    return data.transactions.filter(item => transactionPeriod(item) === period);
+  }
+
+  function normalizedAllocation(item) {
+    if (item.type === "income") return "income";
+    if (["me", "shared", "other", "unknown"].includes(item.allocation)) return item.allocation;
+    if (["essential", "lifestyle"].includes(item.allocation)) return "me";
+    return "unknown";
+  }
+
+  function categoryById(categoryId) {
+    return data.categories.find((item) => item.id === categoryId) || data.categories.find((item) => item.id === "uncategorized") || { id: "uncategorized", name: "Sem categoria", group: "uncategorized" };
+  }
+
+  function categoryLabel(categoryId) {
+    const category = categoryById(categoryId);
+    return category.parentId ? categoryById(category.parentId).name + " › " + category.name : category.name;
+  }
+
+  function categoryOptions(selected = "uncategorized") {
+    return data.categories.map((category) => `<option value="${esc(category.id)}" ${category.id === selected ? "selected" : ""}>${esc(categoryLabel(category.id))}</option>`).join("");
+  }
+
+  function summaryFor(period) {
+    return summarizeTransactions(period, transactionsIn(period), monthBase(period));
+  }
+
+  function summarizeTransactions(period, items, base) {
+    const expensesAdded = items.filter((item) => item.type === "expense" && !item.baseline);
+    const incomeAdded = items.filter((item) => item.type === "income");
+    const addedExpense = sumMoney(expensesAdded, (item) => item.personalAmount ?? item.amount ?? 0);
+    const addedIncome = sumMoney(incomeAdded, (item) => item.amount);
+    const salaryAdded = sumMoney(incomeAdded.filter((item) => item.incomeKind === "salary"), (item) => item.amount);
+    const importedForecast = items.filter((item) => item.baseline && item.status === "forecast");
+    const importedForecastTotal = sumMoney(importedForecast, (item) => item.personalAmount ?? item.amount ?? 0);
+    const baseExpense = base ? Number(base.expenses || 0) : importedForecastTotal;
+    const baseSalary = base?.salary == null ? null : Number(base.salary);
+    return {
+      period,
+      expenses: fromCents(toCents(baseExpense) + toCents(addedExpense)),
+      baseExpense,
+      addedExpense,
+      salary: baseSalary == null && !salaryAdded ? null : fromCents(toCents(baseSalary || 0) + toCents(salaryAdded)),
+      income: baseSalary == null && !incomeAdded.length ? null : fromCents(toCents(baseSalary || 0) + toCents(addedIncome)),
+      addedIncome,
+      status: base?.status || (importedForecast.length ? "projeção" : "app"),
+      hasBase: Boolean(base || importedForecast.length),
+      items
+    };
+  }
+
+  function changeRate(period) {
+    const previous = summaryFor(addMonths(period, -1));
+    const current = summaryFor(period);
+    if (!previous.expenses) return null;
+    return ((current.expenses - previous.expenses) / previous.expenses) * 100;
+  }
+
+  function effectivePayment(payment) {
+    return Number(payment.includedAmount ?? payment.amount ?? 0);
+  }
+
+  function paymentsFor(period) {
+    return commitmentsFor(period).payments;
+  }
+
+  function paymentTotals(period) {
+    return summarizePayments(paymentsFor(period));
+  }
+
+  function summarizePayments(payments) {
+    return {
+      planned: fromCents(payments.reduce((sum, item) => sum + toCents(effectivePayment(item)), 0)),
+      open: fromCents(payments.filter((item) => !item.paid).reduce((sum, item) => sum + toCents(effectivePayment(item)), 0)),
+      paid: fromCents(payments.filter((item) => item.paid).reduce((sum, item) => sum + toCents(effectivePayment(item)), 0)),
+      count: payments.filter((item) => !item.paid).length
+    };
+  }
+
+  function receiveTotals(items = data.receivables) {
+    const openItems = items.filter((item) => !item.paid);
+    return {
+      open: sumMoney(openItems, (item) => item.amount),
+      all: sumMoney(items, (item) => item.amount),
+      openItems
+    };
+  }
+
+  function installmentTotal() {
+    return sumMoney(data.installments, (item) => item.remainingAmount);
+  }
+
+  function installmentPersonalTotal() {
+    return sumMoney(data.installments.filter((item) => item.owner === "Eu"), (item) => item.remainingAmount);
+  }
+
+  function installmentEnd(item) {
+    const count = Number(item.remainingCount);
+    if (!item.firstDueMonth || !Number.isInteger(count) || count < 1 || toCents(item.monthlyAmount) <= 0) return "";
+    const end = addMonths(item.firstDueMonth, count - 1);
+    return item.endMonth && item.endMonth < end ? item.endMonth : end;
+  }
+
+  function isInstallment(item) {
+    if (item.installmentId || Number(item.installmentCount) > 1) return true;
+    const match = (item.description || "").match(/\b(\d{1,3})\s*\/\s*(\d{1,3})\b/);
+    return Boolean(match && +match[1] > 0 && +match[2] > 1 && +match[1] <= +match[2]);
+  }
+
+  function cardKeyFor(item) {
+    if (item.cardId) return item.cardId;
+    if (transactionKind(item) !== "credit" || !item.account) return "";
+    const key = bankKey(item.account);
+    const cards = data.creditLimits.filter(card => bankKey(bankName(card.bankId, card.name)) === key);
+    return cards.length === 1 ? cards[0].id : "history-" + key;
+  }
+
+  function installmentName(value) {
+    return normalizedText(value).replace(/\s*\d+\s*\/\s*\d+\b/g, "").replace(/\s*\([^)]*\)/g, "").trim();
+  }
+
+  // Apenas as leituras da mesma renderização compartilham as projeções.
+  const monthlyProjections = new Map();
+  function commitmentsFor(period) {
+    if (monthlyProjections.has(period)) return monthlyProjections.get(period);
+    const purchases = data.transactions.filter(item => item.type === "expense" && periodOf(item.invoiceDueDate || item.date) === period);
+    const installments = purchases.filter(isInstallment);
+    const unmatched = new Set(installments);
+    const payments = data.payments.filter(item => periodOf(item.dueDate) === period).map(item => ({ ...item }));
+    const invoices = payments.filter(item => item.cardId);
+    const groups = new Map();
+    function groupFor(key, source) {
+      if (!groups.has(key)) groups.set(key, { source, purchases: [], plans: [], planned: 0 });
+      return groups.get(key);
+    }
+    for (const item of purchases) {
+      const key = cardKeyFor(item);
+      if (key) groupFor(key, item).purchases.push(item);
+    }
+    let installmentCents = installments.reduce((sum, item) => sum + toCents(item.amount), 0);
+    let projectedPersonalCents = 0;
+    for (const plan of data.installments) {
+      if (period < plan.firstDueMonth || period > installmentEnd(plan)) continue;
+      const key = cardKeyFor(plan);
+      const cents = toCents(plan.monthlyAmount);
+      const recorded = [...unmatched].find(item => item.installmentId === plan.id ||
+        (cardKeyFor(item) === key && installmentName(item.description) === installmentName(plan.name)
+          && toCents(item.amount) === cents && (key || item.account === plan.account)));
+      if (recorded) {
+        unmatched.delete(recorded);
+        continue;
+      }
+      installmentCents += cents;
+      if (!plan.owner || plan.owner === "Eu") projectedPersonalCents += cents;
+      if (key) {
+        const group = groupFor(key, plan);
+        group.planned += cents;
+        group.plans.push(plan);
+      } else if (!payments.some(p => p.installmentId === plan.id || (!p.cardId && p.account === plan.account
+        && installmentName(p.name) === installmentName(plan.name) && toCents(effectivePayment(p)) === cents))) {
+        payments.push({ ...plan, dueDate: period + "-01", amount: fromCents(cents), projected: true, monthOnly: true, virtual: true });
+      }
+    }
+    for (const [key, group] of groups) {
+      const card = data.creditLimits.find(entry => entry.id === key);
+      const payment = invoices.find(item => item.cardId === key);
+      const recordedCents = group.purchases.reduce((sum, item) => sum + toCents(item.amount), 0);
+      if (payment) {
+        // Uma fatura manual cobre o valor informado. Uma automática cobre as compras já vinculadas.
+        if (group.planned && !payment.paid) {
+          const existing = toCents(effectivePayment(payment));
+          const expected = Math.max(existing, recordedCents + group.planned);
+          if (expected > existing) {
+            payment.includedAmount = fromCents(expected);
+            payment.projected = true;
+          }
+        }
+        continue;
+      }
+      if (!recordedCents && !group.planned) continue;
+      const historical = !group.planned && group.purchases.every(item => item.status === "historical" ||
+        (item.baseline && item.status !== "forecast" && !item.invoiceDueDate));
+      const due = group.purchases.find(item => item.invoiceDueDate)?.invoiceDueDate;
+      const projectedDue = group.planned && validISODate(card?.dueDate)
+        ? addDateMonths(card.dueDate, diffMonths(periodOf(card.dueDate), period)) : "";
+      const account = bankName(card?.bankId, group.source.account);
+      const invoice = {
+        cardId: key, bankId: card?.bankId || group.source.bankId, account,
+        name: "Fatura · " + (card?.cardName || account), dueDate: due || projectedDue || period + "-01",
+        amount: fromCents(recordedCents + group.planned), monthOnly: !due && !projectedDue,
+        paid: historical, historical, projected: Boolean(group.planned), virtual: true
+      };
+      invoices.push(invoice);
+      if (!historical) payments.push(invoice);
+    }
+    const byDate = (a, b) => a.dueDate.localeCompare(b.dueDate);
+    const result = { cardGroups: groups, payments: payments.sort(byDate), invoices: invoices.sort(byDate),
+      installments: fromCents(installmentCents), projectedPersonal: fromCents(projectedPersonalCents) };
+    monthlyProjections.set(period, result);
+    return result;
+  }
+
+  function installmentMonthlyTotal(period) {
+    return commitmentsFor(period).installments;
+  }
+
+  function investmentValue(item) {
+    if (item.linkedBalanceId) return Number(data.balances.find((balance) => balance.id === item.linkedBalanceId)?.amount || 0);
+    return Number(item.currentValue || 0);
+  }
+
+  function investmentTotal() {
+    return sumMoney(data.investmentAccounts, investmentValue);
+  }
+
+  function budgetTotalFor(period) {
+    return sumMoney(data.monthlyBudgets.filter((item) => item.period === period), (item) => item.limit);
+  }
+
+  function budgetForCategory(period, categoryId) {
+    return sumMoney(data.monthlyBudgets.filter((item) => item.period === period && item.categoryId === categoryId), (item) => item.limit);
+  }
+
+  function budgetSpend(period, budgets) {
+    const ids = new Set(budgets.map(item => item.categoryId));
+    return sumMoney(knownPersonalExpenses(period).filter(item => ids.has(item.category) || ids.has(categoryById(item.category).parentId)), analyticsExpenseAmount);
+  }
+
+  function categorySpendFor(period, categoryId) {
+    return sumMoney(transactionsIn(period).filter((item) => item.type === "expense" && (item.category === categoryId || categoryById(item.category).parentId === categoryId)), analyticsExpenseAmount);
+  }
+
+  function forecastFor(period) {
+    const summary = summaryFor(period);
+    const monthly = commitmentsFor(period);
+    const additional = summary.hasBase ? 0 : monthly.projectedPersonal;
+    return {
+      period, income: summary.income,
+      expenses: fromCents(toCents(summary.expenses) + toCents(additional)),
+      status: additional ? "projeção" : summary.hasBase || summary.items.length ? summary.status : "sem dados",
+      hasData: Boolean(summary.hasBase || summary.items.length || additional),
+      installments: monthly.installments,
+      budget: budgetTotalFor(period)
+    };
+  }
+
+  function balanceTotal() {
+    return fromCents(toCents(sumMoney(data.balances, (item) => item.amount)) + toCents(sumMoney(data.bankAccounts, (item) => item.amount)));
+  }
+
+  function creditTotals() {
+    return {
+      used: sumMoney(data.creditLimits, (item) => item.used),
+      available: sumMoney(data.creditLimits, (item) => item.available),
+      total: sumMoney(data.creditLimits, (item) => item.total)
+    };
+  }
+
+  function transactionKind(value) {
+    const kind = typeof value === "string" ? value : value?.transactionKind;
+    return ["credit", "transfer", "pix", "debit", "fee", "other"].includes(kind) ? kind : "unknown";
+  }
+
+  function transactionKindLabel(kind) {
+    return ({ credit: "Crédito", transfer: "Transferência", pix: "Pix", debit: "Débito", fee: "Tarifa", other: "Outro", unknown: "Sem tipo" })[kind] || "Sem tipo";
+  }
+
+  function bankKey(value) {
+    const normalized = String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("pt-BR");
+    if (normalized.includes("nubank") || normalized.includes("nu bank")) return "nubank";
+    if (normalized.includes("itau")) return "itau";
+    if (normalized.includes("mercado pago")) return "mercado-pago";
+    if (normalized.includes("sicoob")) return "sicoob";
+    if (normalized === "inter" || normalized.startsWith("inter ") || normalized.startsWith("inter-")) return "inter";
+    return normalized.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "sem-conta";
+  }
+
+  function bankById(bankId) {
+    return data.banks.find((bank) => bank.id === bankId) || null;
+  }
+
+  function bankName(bankId, fallback = "") {
+    return bankById(bankId)?.name || fallback || "Banco não informado";
+  }
+
+  const bankLogoAssets = [
+    { match: "itau", label: "Itaú", light: "assets/banks/Itau.png", dark: "assets/banks/Itau-Fundo.png" },
+    { match: "mercado-pago", label: "Mercado Pago", light: "assets/banks/Mercado-Pago.png", dark: "assets/banks/Mercado-Pago-Fundo.png" },
+    { match: "nubank", label: "Nubank", light: "assets/banks/Nubank.png", dark: "assets/banks/Nubank-Fundo.png" },
+    { match: "picpay", label: "PicPay", light: "assets/banks/PicPay.png", dark: "assets/banks/PicPay-Fundo.png" },
+    { match: "sicoob", label: "Sicoob", light: "assets/banks/Sicoob.png", dark: "assets/banks/Sicoob-Fundo.png" },
+    { match: "pierre", label: "Pierre", light: "assets/banks/Pierre.webp", dark: "assets/banks/Pierre.webp" },
+    { match: "99", label: "99", light: "assets/banks/99.svg", dark: "assets/banks/99.svg" }
+  ];
+
+  function bankLogoMarkup(name) {
+    const key = bankKey(name);
+    const palette = {
+      itau: { bg: "#ec7000", fg: "#fff", label: "It" },
+      "mercado-pago": { bg: "#009ee3", fg: "#fff", label: "MP" },
+      nubank: { bg: "#820ad1", fg: "#fff", label: "Nu" },
+      picpay: { bg: "#11c76f", fg: "#fff", label: "PP" },
+      sicoob: { bg: "#003641", fg: "#7db61c", label: "Sc" },
+      pierre: { bg: "#2b423e", fg: "#d9eee6", label: "Pi" },
+      "99": { bg: "#ffd400", fg: "#1a1a1a", label: "99" }
+    };
+    const match = Object.keys(palette).find((k) => key.includes(k));
+    if (!match) return `<span class="account-mark bank-logo-mark bank-logo-fallback" aria-hidden="true">${esc(String(name || "B").trim().charAt(0).toLocaleUpperCase("pt-BR") || "B")}</span>`;
+    const brand = palette[match];
+    return `<span class="account-mark bank-logo-mark bank-logo-monogram" style="background:${brand.bg};color:${brand.fg}" aria-hidden="true">${brand.label}</span>`;
+  }
+
+  function bankSelectOptions(selected = "") {
+    return data.banks.map((bank) => ({ value: bank.id, label: bank.name }));
+  }
+
+  function accountOrCardOptions(item = null, options = {}) {
+    const values = [];
+    data.bankAccounts.forEach((account) => values.push({ value: `account:${account.id}`, label: `${bankName(account.bankId)} · ${account.name}` }));
+    data.creditLimits.forEach((card) => values.push({ value: `card:${card.id}`, label: `${bankName(card.bankId, card.name)} · ${card.cardName || "Cartão"}` }));
+    if (options.includeBanks !== false) data.banks.forEach((bank) => values.push({ value: `bank:${bank.id}`, label: `${bank.name} · outro meio` }));
+    ["Débito/PIX", "Dinheiro", "Outra conta"].forEach((name) => values.push({ value: `cash:${name}`, label: name }));
+    if (item?.account && !values.some((entry) => entry.value.endsWith(`:${item.cardId || item.bankAccountId || ""}`)) && !values.some((entry) => bankKey(entry.label.split(" · ")[0]) === bankKey(item.account))) {
+      values.push({ value: `historical:${item.account}`, label: `${item.account} · cadastro antigo` });
+    }
+    const source = item?.cardId ? `card:${item.cardId}` : item?.bankAccountId ? `account:${item.bankAccountId}` : item?.bankId ? `bank:${item.bankId}` : item?.account && data.banks.some((bank) => bankKey(bank.name) === bankKey(item.account)) ? `bank:${data.banks.find((bank) => bankKey(bank.name) === bankKey(item.account)).id}` : item?.account ? `cash:${item.account}` : "";
+    return { options: values, selected: source };
+  }
+
+  function cardSelectionOptions(item = null) {
+    const options = cardEntries().map((card) => ({ value: `card:${card.id}`, label: `${card.institution} · ${card.cardName}` }));
+    const legacyBank = item?.bankId || data.banks.find((bank) => bankKey(bank.name) === bankKey(item?.account))?.id || "";
+    const matched = data.creditLimits.find((card) => card.bankId === legacyBank);
+    const selected = item?.cardId ? `card:${item.cardId}` : item?.id && item?.account ? `historical:${item.account}` : matched ? `card:${matched.id}` : item?.account ? `historical:${item.account}` : options[0]?.value || "";
+    if (selected.startsWith("historical:") && !options.some((option) => option.value === selected)) options.push({ value: selected, label: `${item.account} · cartão histórico` });
+    return { options, selected };
+  }
+
+  function resolveAccountOrCard(value) {
+    const [kind, ...rest] = String(value || "").split(":");
+    const selectedId = rest.join(":");
+    if (kind === "card") {
+      const card = data.creditLimits.find((entry) => entry.id === selectedId) || cardEntries().find((entry) => entry.id === selectedId);
+      if (!card) return { account: "Outra conta", bankId: "", cardId: "", bankAccountId: "" };
+      const resolvedBankId = card.bankId || data.banks.find((bank) => bankKey(bank.name) === bankKey(card.institution || card.name))?.id || "";
+      return { account: bankName(resolvedBankId, card.institution || card.name), bankId: resolvedBankId, cardId: data.creditLimits.some((entry) => entry.id === card.id) ? card.id : "", bankAccountId: "" };
+    }
+    if (kind === "account") {
+      const account = data.bankAccounts.find((entry) => entry.id === selectedId);
+      if (!account) return { account: "Outra conta", bankId: "", cardId: "", bankAccountId: "" };
+      return { account: bankName(account.bankId), bankId: account.bankId, cardId: "", bankAccountId: account.id };
+    }
+    if (kind === "bank") return { account: bankName(selectedId), bankId: selectedId, cardId: "", bankAccountId: "" };
+    const name = kind === "cash" || kind === "historical" ? selectedId : String(value || "Outra conta");
+    const matchedBank = data.banks.find((bank) => bankKey(bank.name) === bankKey(name));
+    return { account: name || "Outra conta", bankId: matchedBank?.id || "", cardId: "", bankAccountId: "" };
+  }
+
+  function transactionCardForSource(value, kind) {
+    const source = resolveAccountOrCard(value);
+    if (source.cardId) return { source, card: data.creditLimits.find((item) => item.id === source.cardId) || null, ambiguous: false };
+    const cards = kind === "credit" && source.bankId ? data.creditLimits.filter((item) => item.bankId === source.bankId) : [];
+    if (cards.length === 1) {
+      const card = cards[0];
+      return { source: { account: bankName(card.bankId, card.name), bankId: card.bankId, cardId: card.id, bankAccountId: "" }, card, ambiguous: false };
+    }
+    return { source, card: null, ambiguous: cards.length > 1, missing: kind === "credit" && Boolean(source.bankId) && cards.length === 0 };
+  }
+
+  function cardAccounts() {
+    const configured = data.creditLimits.map((item) => item.name);
+    const historicalCards = [...new Set(data.transactions.filter((item) => item.transactionKind === "credit").map((item) => item.account).filter(Boolean))].filter((account) => !configured.some((name) => bankKey(name) === bankKey(account)));
+    return [...new Map([...configured, ...historicalCards].map((account) => [bankKey(account), account])).values()];
+  }
+
+  function cardEntries() {
+    const configured = data.creditLimits.map((item) => ({ ...item, institution: bankName(item.bankId, item.name), hasLimit: true }));
+    const historyOnly = cardAccounts().filter((name) => !data.creditLimits.some((item) => bankKey(bankName(item.bankId, item.name)) === bankKey(name))).map((name) => ({ id: `history-${bankKey(name)}`, name, institution: name, cardName: `Cartão ${name}`, total: null, used: null, available: null, hasLimit: false }));
+    return [...configured, ...historyOnly];
+  }
+
+  function pendingCardUsage(cardId) {
+    return sumMoney(data.transactions.filter((item) => {
+      if (item.cardUsageAppliedCardId !== cardId || Number(item.cardUsageAppliedAmount || 0) <= 0) return false;
+      if (!item.invoicePaymentId) return true;
+      const payment = data.payments.find((entry) => entry.id === item.invoicePaymentId);
+      return !payment?.paid;
+    }), (item) => item.cardUsageAppliedAmount);
+  }
+
+  function syncCardUsage(cardId) {
+    const card = data.creditLimits.find((item) => item.id === cardId);
+    if (!card) return;
+    if (card.manualUsedBase == null || !Number.isFinite(Number(card.manualUsedBase))) card.manualUsedBase = Number(card.used || 0);
+    card.used = fromCents(toCents(card.manualUsedBase) + toCents(pendingCardUsage(cardId)));
+    card.available = fromCents(toCents(card.total || 0) - toCents(card.used));
+  }
+
+  function cardInvoicePayment(card, dueDate) {
+    const duePeriod = periodOf(dueDate);
+    const exact = data.payments.find((item) => item.cardId === card.id && periodOf(item.dueDate) === duePeriod);
+    if (exact) return exact;
+    const cardsAtBank = data.creditLimits.filter((item) => item.bankId === card.bankId);
+    const institution = bankName(card.bankId, card.name);
+    const cardLabel = bankKey(card.cardName || "");
+    const candidates = data.payments.filter((item) => !item.cardId && !item.autoCardInvoice
+      && periodOf(item.dueDate) === duePeriod
+      && bankKey(item.account) === bankKey(institution)
+      && (/fatura/i.test(item.name || "") || bankKey(item.name) === bankKey(institution)
+        || (cardLabel.length > 2 && bankKey(item.name).includes(cardLabel))));
+    if (candidates.length !== 1) return null;
+    const candidate = candidates[0];
+    const isCardSpecific = cardLabel.length > 2 && bankKey(candidate.name).includes(cardLabel);
+    return cardsAtBank.length === 1 || isCardSpecific ? candidate : null;
+  }
+
+  function linkCardPurchaseToInvoice(item, card, dueDate) {
+    let payment = cardInvoicePayment(card, dueDate);
+    if (!payment) {
+      payment = {
+        id: id("pay"), name: `Fatura · ${card.cardName || bankName(card.bankId, card.name)}`,
+        dueDate, account: bankName(card.bankId, card.name), bankId: card.bankId, cardId: card.id,
+        amount: 0, includedAmount: 0, paid: false,
+        note: "Gerada automaticamente pelas compras registradas neste cartão.",
+        autoCardInvoice: true, cardInvoiceGenerated: true, autoCardTransactions: []
+      };
+      data.payments.push(payment);
+    } else if (!Array.isArray(payment.autoCardTransactions)) {
+      payment.autoCardTransactions = [];
+      payment.autoCardInvoice = true;
+      payment.autoCardManualFloorCents = toCents(effectivePayment(payment));
+      payment.autoCardOriginalAmount = payment.amount;
+      payment.autoCardOriginalHadIncludedAmount = Object.prototype.hasOwnProperty.call(payment, "includedAmount");
+      payment.autoCardOriginalIncludedAmount = payment.includedAmount;
+      payment.autoCardOriginalCardId = payment.cardId || "";
+      payment.autoCardOriginalDueDate = payment.dueDate;
+      payment.autoCardOriginalPaid = Boolean(payment.paid);
+      payment.autoCardOriginalName = payment.name;
+      payment.autoCardOriginalAccount = payment.account;
+      payment.autoCardOriginalBankId = payment.bankId;
+      payment.cardId = card.id;
+    } else if (payment.autoCardManualFloorCents == null && !payment.cardInvoiceGenerated) {
+      const previousIds = new Set(payment.autoCardTransactions);
+      const previousLinkedCents = data.transactions.filter((transaction) => previousIds.has(transaction.id))
+        .reduce((sum, transaction) => sum + toCents(transaction.amount), 0);
+      payment.autoCardManualFloorCents = Math.max(0, toCents(effectivePayment(payment)) - previousLinkedCents);
+      if (payment.autoCardOriginalAmount == null) payment.autoCardOriginalAmount = fromCents(Math.max(0, toCents(payment.amount) - previousLinkedCents));
+      if (payment.autoCardOriginalHadIncludedAmount == null) {
+        payment.autoCardOriginalHadIncludedAmount = Object.prototype.hasOwnProperty.call(payment, "includedAmount");
+        payment.autoCardOriginalIncludedAmount = payment.autoCardOriginalHadIncludedAmount ? fromCents(payment.autoCardManualFloorCents) : undefined;
+      }
+      if (payment.autoCardOriginalName == null) payment.autoCardOriginalName = payment.name;
+      if (payment.autoCardOriginalAccount == null) payment.autoCardOriginalAccount = payment.account;
+      if (payment.autoCardOriginalBankId == null) payment.autoCardOriginalBankId = payment.bankId;
+    }
+    payment.dueDate = dueDate;
+    payment.account = bankName(card.bankId, card.name);
+    payment.bankId = card.bankId;
+    payment.cardId = card.id;
+    payment.autoCardTransactions = [...new Set([...(payment.autoCardTransactions || []), item.id])];
+    const linkedIds = new Set(payment.autoCardTransactions);
+    const linkedCents = data.transactions.filter((transaction) => linkedIds.has(transaction.id))
+      .reduce((sum, transaction) => sum + toCents(transaction.amount), 0);
+    const totalCents = Math.max(Number(payment.autoCardManualFloorCents || 0), linkedCents);
+    payment.amount = fromCents(totalCents);
+    payment.includedAmount = fromCents(totalCents);
+    payment.paid = false;
+    payment.autoCardInvoice = true;
+    item.invoiceDueDate = dueDate;
+    item.invoicePaymentId = payment.id;
+    item.invoiceContribution = Number(item.amount || 0);
+    return payment;
+  }
+
+  function unlinkCardPurchaseFromInvoice(item) {
+    if (!item?.invoicePaymentId) return;
+    const payment = data.payments.find((entry) => entry.id === item.invoicePaymentId);
+    if (!payment) return;
+    payment.autoCardTransactions = (payment.autoCardTransactions || []).filter((transactionId) => transactionId !== item.id);
+    if (payment.autoCardTransactions.length) {
+      const linkedIds = new Set(payment.autoCardTransactions);
+      const linkedCents = data.transactions.filter((transaction) => linkedIds.has(transaction.id))
+        .reduce((sum, transaction) => sum + toCents(transaction.amount), 0);
+      const totalCents = Math.max(Number(payment.autoCardManualFloorCents || 0), linkedCents);
+      payment.amount = fromCents(totalCents);
+      payment.includedAmount = fromCents(totalCents);
+      return;
+    }
+    if (payment.cardInvoiceGenerated) {
+      data.payments = data.payments.filter((entry) => entry.id !== payment.id);
+      return;
+    }
+    delete payment.autoCardTransactions;
+    delete payment.autoCardInvoice;
+    payment.amount = payment.autoCardOriginalAmount;
+    if (payment.autoCardOriginalHadIncludedAmount) payment.includedAmount = payment.autoCardOriginalIncludedAmount;
+    else delete payment.includedAmount;
+    payment.cardId = payment.autoCardOriginalCardId || "";
+    payment.dueDate = payment.autoCardOriginalDueDate || payment.dueDate;
+    payment.paid = Boolean(payment.autoCardOriginalPaid);
+    payment.name = payment.autoCardOriginalName ?? payment.name;
+    payment.account = payment.autoCardOriginalAccount ?? payment.account;
+    if (payment.autoCardOriginalBankId != null) payment.bankId = payment.autoCardOriginalBankId;
+    else delete payment.bankId;
+    delete payment.autoCardOriginalCardId;
+    delete payment.autoCardOriginalDueDate;
+    delete payment.autoCardOriginalPaid;
+    delete payment.autoCardManualFloorCents;
+    delete payment.autoCardOriginalAmount;
+    delete payment.autoCardOriginalHadIncludedAmount;
+    delete payment.autoCardOriginalIncludedAmount;
+    delete payment.autoCardOriginalName;
+    delete payment.autoCardOriginalAccount;
+    delete payment.autoCardOriginalBankId;
+  }
+
+  function applyCardPurchase(item) {
+    if (item.type !== "expense" || !item.cardId || item.baseline) return null;
+    const card = data.creditLimits.find((entry) => entry.id === item.cardId);
+    if (!card) return null;
+    if (card.manualUsedBase == null || !Number.isFinite(Number(card.manualUsedBase))) card.manualUsedBase = Number(card.used || 0);
+    item.cardUsageAppliedCardId = card.id;
+    item.cardUsageAppliedAmount = Number(item.amount || 0);
+    const cycle = cardInvoiceCycle(card, item.date);
+    if (cycle) {
+      const payment = linkCardPurchaseToInvoice(item, card, cycle.dueDate);
+      view.commitmentMonth = periodOf(cycle.dueDate);
+      syncCardUsage(card.id);
+      return { card, cycle, payment };
+    }
+    item.invoiceDueDate = "";
+    syncCardUsage(card.id);
+    return { card, cycle: null, payment: null };
+  }
+
+  function reconcileCardInvoices(cardId) {
+    const card = data.creditLimits.find((item) => item.id === cardId);
+    if (!card) return 0;
+    let reconciled = 0;
+    data.transactions.filter((item) => item.type === "expense" && item.cardUsageAppliedCardId === cardId).forEach((item) => {
+      const previousPayment = item.invoicePaymentId ? data.payments.find((entry) => entry.id === item.invoicePaymentId) : null;
+      if (previousPayment?.paid) return;
+      const cycle = cardInvoiceCycle(card, item.date);
+      if (!cycle) {
+        if (item.invoicePaymentId) unlinkCardPurchaseFromInvoice(item);
+        delete item.invoiceDueDate;
+        delete item.invoicePaymentId;
+        delete item.invoiceContribution;
+        const receivable = data.receivables.find((entry) => entry.id === item.linkedReceivableId);
+        if (receivable?.autoInvoiceDueDate) {
+          receivable.dueDate = "";
+          delete receivable.autoInvoiceDueDate;
+        }
+        return;
+      }
+      if (previousPayment?.cardId === cardId && previousPayment.dueDate === cycle.dueDate
+        && item.invoiceDueDate === cycle.dueDate && Number(item.invoiceContribution) === Number(item.amount)) return;
+      if (item.invoicePaymentId) unlinkCardPurchaseFromInvoice(item);
+      delete item.invoiceDueDate;
+      delete item.invoicePaymentId;
+      delete item.invoiceContribution;
+      linkCardPurchaseToInvoice(item, card, cycle.dueDate);
+      const receivable = data.receivables.find((entry) => entry.id === item.linkedReceivableId);
+      if (receivable && (!receivable.dueDate || receivable.autoInvoiceDueDate)) {
+        receivable.dueDate = cycle.dueDate;
+        receivable.autoInvoiceDueDate = true;
+      }
+      reconciled += 1;
+      view.commitmentMonth = periodOf(cycle.dueDate);
+    });
+    syncCardUsage(cardId);
+    return reconciled;
+  }
+
+  function isEstimatedShare(item) {
+    return item.baseline && normalizedAllocation(item) === "unknown" && !(item.personalAmount > 0)
+      && !data.receivables.some(entry => entry.id === item.linkedReceivableId);
+  }
+
+  function analyticsExpenseAmount(item) {
+    const allocation = normalizedAllocation(item);
+    if (allocation === "other") return 0;
+    if (allocation === "shared") return Number(item.personalAmount || 0);
+    if (allocation === "me") return Number(item.personalAmount ?? item.amount ?? 0);
+    if (item.personalAmount > 0) return Number(item.personalAmount);
+    if (item.baseline && item.category && item.category !== "uncategorized") {
+      if (item.linkedReceivableId) {
+        const linked = data.receivables.find(entry => entry.id === item.linkedReceivableId);
+        if (linked) return fromCents(Math.max(0, toCents(item.amount) - toCents(linked.amount)));
+      }
+      return Number(item.amount || 0);
+    }
+    return 0;
+  }
+
+  function knownPersonalExpenses(period) {
+    return transactionsIn(period).filter((item) => item.type === "expense" && analyticsExpenseAmount(item) > 0);
+  }
+
+  function completedMonthsBefore(period, count = 3) {
+    return data.monthlySummary.filter((item) => item.period < period && item.status === "realizado" && item.salary != null).sort((a, b) => b.period.localeCompare(a.period)).slice(0, count).reverse();
+  }
+
+  function average(values) {
+    return values.length ? round(sumMoney(values) / values.length) : null;
+  }
+
+  function emergencyGoal() {
+    return data.goals.find((goal) => goal.kind === "emergency") || null;
+  }
+
+  function emergencyCurrent() {
+    return Number(data.balances.find((item) => item.id === "cofrinho")?.amount || 0);
+  }
+
+  function goalCurrent(goal) {
+    return goal?.kind === "emergency" ? emergencyCurrent() : Number(goal?.current || 0);
+  }
+
+  function maxInstallmentEnd(account) {
+    const rows = data.installments.filter((item) => bankKey(item.account) === bankKey(account) && Number(item.remainingCount || 0) > 0);
+    return rows.map((item) => item.endMonth || (item.firstDueMonth ? addMonths(item.firstDueMonth, Number(item.remainingCount) - 1) : "")).filter(Boolean).sort().at(-1) || "";
+  }
+
+  function futurePaymentsForAccount(account, afterPeriod = view.month) {
+    const rows = data.payments.filter((item) => !item.paid && bankKey(item.account) === bankKey(account) && periodOf(item.dueDate) > afterPeriod).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    if (!rows.length) return null;
+    const firstPeriod = periodOf(rows[0].dueDate);
+    return { period: firstPeriod, amount: sumMoney(rows.filter((item) => periodOf(item.dueDate) === firstPeriod), effectivePayment) };
+  }
+
+  function futurePaymentsForCard(card, afterPeriod = view.month) {
+    const configuredCardsAtBank = data.creditLimits.filter((item) => item.bankId === card.bankId);
+    const exact = periodsAvailable().filter(month => month > afterPeriod).flatMap(month => paymentsFor(month)).filter((item) => !item.paid && item.cardId === card.id && periodOf(item.dueDate) > afterPeriod).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    if (exact.length) {
+      const period = periodOf(exact[0].dueDate);
+      return { period, amount: sumMoney(exact.filter((item) => periodOf(item.dueDate) === period), effectivePayment) };
+    }
+    const shared = data.payments.filter((item) => !item.paid && !item.cardId && bankKey(item.account) === bankKey(card.institution) && periodOf(item.dueDate) > afterPeriod).sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    if (shared.length && configuredCardsAtBank.length > 1) return { unassigned: true };
+    if (shared.length) {
+      const period = periodOf(shared[0].dueDate);
+      return { period, amount: sumMoney(shared.filter((item) => periodOf(item.dueDate) === period), effectivePayment) };
+    }
+    return null;
+  }
+
+  function installmentEndForCard(card) {
+    const active = data.installments.filter((item) => Number(item.remainingCount || 0) > 0);
+    const exact = active.filter((item) => item.cardId === card.id);
+    if (exact.length) return exact.map((item) => item.endMonth || (item.firstDueMonth ? addMonths(item.firstDueMonth, Number(item.remainingCount) - 1) : "")).filter(Boolean).sort().at(-1) || "";
+    const bankCards = data.creditLimits.filter((item) => item.bankId === card.bankId);
+    if (bankCards.length > 1 && active.some((item) => !item.cardId && bankKey(item.account) === bankKey(card.institution))) return "Cartão não vinculado";
+    return maxInstallmentEnd(card.institution);
+  }
+
+  function healthStatus(value, labels = {}) {
+    const text = labels[value] || ({ good: "Bom", attention: "Atenção", critical: "Crítico", missing: "Sem dados" })[value];
+    return `<span class="health-status ${value}">${esc(text)}</span>`;
+  }
+
+  function renderFinancialHealth(period) {
+    const recent = completedMonthsBefore(period, 3);
+    const meanIncome = average(recent.map((item) => item.salary));
+    const meanSurplus = average(recent.map((item) => Number(item.salary) - Number(item.expenses)));
+    const surplusRatio = meanIncome ? meanSurplus / meanIncome : null;
+    const surplusState = surplusRatio == null ? "missing" : surplusRatio < 0 ? "critical" : surplusRatio < .1 ? "attention" : "good";
+    const nextMonth = addMonths(period, 1);
+    const nextOpenPayments = paymentTotals(nextMonth).open;
+    const paymentRatio = meanIncome ? nextOpenPayments / meanIncome : null;
+    const paymentState = paymentRatio == null ? "missing" : paymentRatio > .55 ? "critical" : paymentRatio > .3 ? "attention" : "good";
+    const credits = creditTotals();
+    const creditRatio = credits.total ? credits.used / credits.total : null;
+    const creditState = creditRatio == null ? "missing" : creditRatio > .75 ? "critical" : creditRatio > .4 ? "attention" : "good";
+    const goal = emergencyGoal();
+    const reserve = emergencyCurrent();
+    const reservePercent = goal?.target ? Math.min(100, reserve / Number(goal.target) * 100) : null;
+    const reserveState = reservePercent == null ? "missing" : reservePercent >= 100 ? "good" : reservePercent >= 25 ? "attention" : "critical";
+    const overdraft = data.overdraft || {};
+    const overdraftKnown = overdraft.limit != null && overdraft.used != null;
+    const overdraftState = !overdraftKnown ? "missing" : Number(overdraft.used) > 0 ? "critical" : "good";
+    const rows = [
+      { label: "Sobra média (3 meses)", value: meanSurplus == null ? "Renda mensal não informada" : `${money(meanSurplus)} por mês`, detail: recent.length < 3 ? `Calculada com ${recent.length} mês(es) fechado(s) com salário informado.` : "Média de salário menos despesas dos últimos 3 meses fechados.", state: surplusState },
+      { label: "Pagamentos cadastrados x renda média", value: paymentRatio == null ? "Sem renda média para comparar" : `${money(nextOpenPayments)} em ${monthText(nextMonth, true)} · ${Math.round(paymentRatio * 100)}% da renda média`, detail: "Considera somente pagamentos em aberto cadastrados para o próximo mês; não representa toda a fatura futura.", state: paymentState },
+      { label: "Cheque especial", value: overdraftKnown ? `${money(overdraft.used)} utilizado de ${money(overdraft.limit)}` : "Limite e uso não informados", detail: overdraftKnown && Number(overdraft.used) > 0 ? "Há uso registrado. Consulte seu banco para confirmar juros e prazo." : "Você pode preencher os dados em Contas e cartões.", state: overdraftState, action: "edit-overdraft", actionLabel: overdraftKnown ? "Atualizar" : "Informar" },
+      { label: "Limite dos cartões em uso", value: credits.total ? `${money(credits.used)} de ${money(credits.total)} · ${creditRatio.toLocaleString("pt-BR", { style: "percent", maximumFractionDigits: 1 })}` : "Limites não informados", detail: "Percentual calculado a partir dos limites que você cadastrou.", state: creditState },
+      { label: "Reserva de emergência", value: goal ? `${money(reserve)} de ${money(goal.target)} · ${reservePercent.toFixed(0)}%` : `${money(reserve)} no Cofrinho · meta não definida`, detail: goal ? "O saldo atual do Cofrinho é comparado à meta definida por você." : "Defina uma meta do tipo Reserva de emergência para acompanhar o progresso.", state: reserveState, action: goal ? "edit-goal" : "add-emergency-goal", actionLabel: goal ? "Ajustar meta" : "Definir meta", id: goal?.id }
+    ];
+    return `<section class="card health-card"><div class="card-header"><div><h3 class="card-title">Saúde financeira</h3><p class="card-subtitle">Indicadores calculados com os registros disponíveis no app.</p></div></div><div class="health-list">${rows.map((item) => `<div class="health-row"><span class="health-mark ${item.state}" aria-hidden="true">${item.state === "good" ? "✓" : item.state === "missing" ? "–" : "×"}</span><div class="health-copy"><div class="health-heading"><strong>${esc(item.label)}</strong>${healthStatus(item.state)}</div><p>${esc(item.value)}</p><small>${esc(item.detail)}</small></div>${item.action ? `<button class="button button-light health-action" data-action="${item.action}" ${item.id ? `data-id="${esc(item.id)}"` : ""}>${esc(item.actionLabel)}</button>` : ""}</div>`).join("")}</div><p class="soft-note">Faixas simples do app: sobra média negativa e qualquer uso do cheque especial são Crítico; pagamentos futuros acima de 55% da renda e cartões acima de 75% também. Abaixo de 25% da meta de reserva é Crítico. Isto não é avaliação financeira profissional.</p></section>`;
+  }
+
+  function renderFinancialInsights(period) {
+    const summary = summaryFor(period);
+    const actual = completedMonthsBefore(period, 3);
+    const meanExpense = average(actual.map((item) => item.expenses));
+    const items = transactionsIn(period);
+    const top = knownPersonalExpenses(period).sort((a, b) => analyticsExpenseAmount(b) - analyticsExpenseAmount(a))[0];
+    const uncategorized = items.filter((item) => item.type === "expense" && (item.category || "uncategorized") === "uncategorized").length;
+    const insights = [];
+    if (summary.status === "parcial") insights.push(`${monthText(period, true)} está parcial: ${money(summary.expenses)} em gastos pessoais registrados até agora. Ainda não é comparável ao total de meses fechados.`);
+    else if (meanExpense != null && meanExpense > 0) {
+      const delta = summary.expenses - meanExpense;
+      const pct = Math.abs(delta / meanExpense * 100).toFixed(0);
+      const prefix = summary.status === "projeção" ? `A previsão para ${monthText(period, true)} fica` : `${monthText(period, true)} ficou`;
+      insights.push(`${prefix} ${money(Math.abs(delta))} (${pct}%) ${delta > 0 ? "acima" : "abaixo"} da média de gastos dos ${actual.length} meses fechados anteriores (${money(meanExpense)}).`);
+    }
+    if (top) {
+      const dateNote = top.baseline ? "data exata não disponível na planilha" : dateText(top.date);
+      insights.push(`Maior gasto detalhado${isEstimatedShare(top) ? " (estimativa)" : ""} · ${top.description}, ${money(analyticsExpenseAmount(top))} (${dateNote}).`);
+    }
+    const subscriptionRows = knownPersonalExpenses(period).filter((item) => /assin|subscription/i.test(`${item.category} ${item.description}`));
+    if (subscriptionRows.length) insights.push(`Assinaturas identificadas nos detalhes deste mês somam ${money(sumMoney(subscriptionRows, analyticsExpenseAmount))}.`);
+    const nextInstallments = installmentMonthlyTotal(addMonths(period, 1));
+    if (nextInstallments) insights.push(`Parcelas conhecidas para ${monthText(addMonths(period, 1), true)} somam ${money(nextInstallments)}; ficam separadas das faturas para evitar duplicidade.`);
+    const goal = emergencyGoal();
+    if (goal?.target) insights.push(`A reserva no Cofrinho está em ${Math.min(100, emergencyCurrent() / Number(goal.target) * 100).toFixed(0)}% da meta que você definiu.`);
+    if (uncategorized) insights.push(`${uncategorized} lançamento(s) deste mês estão sem categoria; classificá-los melhora os gráficos por categoria.`);
+    if (data.overdraft?.limit == null || data.overdraft?.used == null) insights.push("O app ainda não tem o limite e o uso do cheque especial; esse indicador não entra em estimativas.");
+    if (!insights.length) insights.push("Ainda há poucos detalhes para gerar comentários neste período. Continue registrando seus movimentos no app.");
+    return `<section class="card insight-card"><div class="card-header"><div><h3 class="card-title">Resumo comentado</h3><p class="card-subtitle">Leituras automáticas de ${esc(monthText(period, true))}, baseadas nos seus registros.</p></div></div><ul class="insight-list">${insights.map((item) => `<li>${esc(item)}</li>`).join("")}</ul></section>`;
+  }
+
+  function costOfLivingStats() {
+    const today = localToday();
+    const expenses = data.transactions.filter((item) => item.type === "expense" && !item.baseline
+      && item.source !== "workbook" && item.status !== "forecast" && validISODate(item.date) && item.date <= today
+      && ["me", "shared"].includes(normalizedAllocation(item))
+      && (normalizedAllocation(item) === "shared" ? Number(item.personalAmount || 0) > 0 : Number(item.personalAmount ?? item.amount ?? 0) > 0));
+    const dates = [...new Set(expenses.map((item) => item.date))].sort();
+    const totalCents = expenses.reduce((sum, item) => {
+      const amount = normalizedAllocation(item) === "shared" ? Number(item.personalAmount || 0) : Number(item.personalAmount ?? item.amount ?? 0);
+      return sum + Math.max(0, toCents(amount));
+    }, 0);
+    const first = dates[0] ? fromISO(dates[0]) : null;
+    const todayDate = fromISO(today);
+    const spanDays = first && todayDate ? Math.floor((Date.UTC(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate()) - Date.UTC(first.getFullYear(), first.getMonth(), first.getDate())) / 86400000) + 1 : 0;
+    const averageDailyCents = spanDays ? totalCents / spanDays : 0;
+    const average = days => dates.length >= 30 ? fromCents(Math.round(averageDailyCents * days)) : null;
+    return { daily: average(1), weekly: average(7), monthly: average(30.4375), distinctDays: dates.length, remainingDays: Math.max(0, 30 - dates.length), spanDays, totalCents, averageDailyCents };
+  }
+
+  function renderCostOfLiving() {
+    const stats = costOfLivingStats();
+    if (stats.distinctDays < 30) {
+      const progress = Math.min(100, stats.distinctDays / 30 * 100);
+      return `<section class="card cost-of-living section-gap"><div class="card-header"><div><h3 class="card-title">Custo de vida</h3><p class="card-subtitle">Estimativa baseada apenas em despesas reais e na sua parte dos gastos.</p></div></div><p>Faltam <strong>${stats.remainingDays} ${stats.remainingDays === 1 ? "dia" : "dias"}</strong> de registros para calcular seu custo de vida com precisão.</p><div class="life-progress" role="progressbar" aria-label="Dias com despesas registradas" aria-valuenow="${stats.distinctDays}" aria-valuemin="0" aria-valuemax="30"><span style="width:${progress}%"></span></div><small>${stats.distinctDays} de 30 dias distintos registrados. Projeções e histórico importado não entram nesta contagem.</small></section>`;
+    }
+    return `<section class="card cost-of-living section-gap"><div class="card-header"><div><h3 class="card-title">Custo de vida</h3><p class="card-subtitle">Médias pessoais a partir de ${stats.spanDays} dias corridos e ${stats.distinctDays} dias com despesas reais.</p></div></div><div class="life-cost-grid"><div><span>Média diária</span><strong>${money(stats.daily)}</strong></div><div><span>Média semanal</span><strong>${money(stats.weekly)}</strong></div><div><span>Média mensal</span><strong>${money(stats.monthly)}</strong></div></div><small>Despesas reais do app até hoje; sem previsões nem valores históricos importados.</small></section>`;
+  }
+
+  function recurringOccurrences(item) {
+    const start = fromISO(item.startDate);
+    if (!start) return [];
+    const today = localToday();
+    const horizon = addDateMonths(today, 12, fromISO(today).getDate());
+    const interval = item.frequency === "annual" ? 12 : 1;
+    const output = [];
+    for (let offset = 0; offset <= 600; offset += interval) {
+      const yearMonth = new Date(start.getFullYear(), start.getMonth() + offset, 1, 12);
+      const month = String(yearMonth.getMonth() + 1).padStart(2, "0");
+      const day = Math.min(Number(item.chargeDay || start.getDate()), new Date(yearMonth.getFullYear(), yearMonth.getMonth() + 1, 0, 12).getDate());
+      const date = `${yearMonth.getFullYear()}-${month}-${String(day).padStart(2, "0")}`;
+      if (date >= item.startDate && date >= today && date <= horizon) output.push(date);
+    }
+    return output;
+  }
+
+  function recurringChargeDateForPeriod(item, period) {
+    if (!item || item.active === false || !validISODate(item.startDate)) return "";
+    const start = fromISO(item.startDate);
+    const [year, month] = period.split("-").map(Number);
+    const chargeMonth = new Date(year, month - 1, 1, 12);
+    if (chargeMonth < new Date(start.getFullYear(), start.getMonth(), 1, 12)) return "";
+    if (item.frequency === "annual" && month !== start.getMonth() + 1) return "";
+    const day = Math.min(Number(item.chargeDay || start.getDate()), new Date(year, month, 0, 12).getDate());
+    const date = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    return date >= item.startDate ? date : "";
+  }
+
+  function generateDueRecurringExpenses() {
+    const today = localToday();
+    const period = periodOf(today);
+    const due = data.recurringExpenses.flatMap((recurring) => {
+      const chargeDate = recurringChargeDateForPeriod(recurring, period);
+      const occurrenceKey = `${recurring.id}:${period}`;
+      if (!chargeDate || chargeDate > today || (recurring.skippedPeriods || []).includes(period) || data.transactions.some((item) => item.recurringId === recurring.id && item.recurringPeriod === period)) return [];
+      const amountCents = Number(recurring.amountCents ?? toCents(recurring.amount));
+      if (!Number.isInteger(amountCents) || amountCents <= 0) return [];
+      const cardId = recurring.cardId || "";
+      return [{
+        id: `recurring-${occurrenceKey}`, type: "expense", date: chargeDate, description: recurring.name,
+        amount: fromCents(amountCents), account: recurring.account || "Outra conta", bankId: recurring.bankId || "",
+        bankAccountId: recurring.bankAccountId || "", cardId, allocation: "me", personalAmount: fromCents(amountCents),
+        transactionKind: cardId ? "credit" : "other", category: recurring.category || "subscriptions",
+        status: cardId ? "bill" : "paid", person: "", note: "Gerada automaticamente da cobrança recorrente.",
+        recurringId: recurring.id, recurringPeriod: period, recurringOccurrenceKey: occurrenceKey
+      }];
+    });
+    if (!due.length) return 0;
+    due.forEach((item) => {
+      data.transactions.push(item);
+      if (item.cardId) applyCardPurchase(item);
+    });
+    return due.length;
+  }
+
+  function renderRecurringExpenses() {
+    const active = data.recurringExpenses.filter((item) => item.active !== false);
+    const projections = active.flatMap((item) => recurringOccurrences(item).map((date) => ({ item, date })))
+      .sort((a, b) => a.date.localeCompare(b.date) || a.item.name.localeCompare(b.item.name, "pt-BR"));
+    const totalCents = projections.reduce((sum, projection) => sum + (projection.item.amountCents != null ? Number(projection.item.amountCents) : toCents(projection.item.amount)), 0);
+    const rows = data.recurringExpenses.map((item) => `<tr><td><strong>${esc(item.name)}</strong><span class="sub-cell">${esc(categoryLabel(item.category || "uncategorized"))}</span></td><td>${item.frequency === "annual" ? "Anual" : "Mensal"} · dia ${Number(item.chargeDay || 1)}</td><td>${esc(item.cardId ? data.creditLimits.find((card) => card.id === item.cardId)?.cardName || item.account : item.account || "Conta")}</td><td class="amount-cell">${money(fromCents(item.amountCents != null ? Number(item.amountCents) : toCents(item.amount)))}</td><td>${item.active === false ? statusPill("Pausada", "neutral") : statusPill("Ativa", "paid")}</td><td><div class="table-actions"><button class="button button-quiet" data-action="toggle-recurring" data-id="${esc(item.id)}">${item.active === false ? "Ativar" : "Pausar"}</button><button class="small-action" data-action="edit-recurring" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-recurring" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.name)}">${icon("trash")}</button></div></td></tr>`).join("");
+    const projectionRows = projections.map(({ item, date }) => `<tr><td>${esc(dateText(date))}</td><td>${esc(item.name)}</td><td>${esc(item.cardId ? data.creditLimits.find((card) => card.id === item.cardId)?.cardName || item.account : item.account || "Conta")}</td><td class="amount-cell">${money(fromCents(item.amountCents != null ? Number(item.amountCents) : toCents(item.amount)))}</td></tr>`).join("");
+    return `<div class="recurring-summary"><div><span>Recorrências ativas</span><strong>${active.length}</strong></div><div><span>Projeção nos próximos 12 meses</span><strong>${money(fromCents(totalCents))}</strong></div></div><section class="card table-card section-gap"><div class="table-heading"><div><h3>Assinaturas e cobranças recorrentes</h3><p>Projeções não viram despesas reais nem alteram saldo ou limite até você registrar a cobrança.</p></div><button class="button button-light" data-action="add-recurring">${icon("plus")} Nova recorrência</button></div>${rows ? `<div class="table-wrap"><table><thead><tr><th>Serviço</th><th>Frequência</th><th>Pagamento</th><th>Valor</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-inline">Nenhuma recorrência cadastrada. Adicione serviços como Spotify, ChatGPT ou internet.</div>`}</section><section class="card table-card section-gap"><div class="table-heading"><div><h3>Próximas cobranças projetadas</h3><p>Até 12 meses a partir de hoje; cobranças anuais aparecem quando entram no período.</p></div></div>${projectionRows ? `<div class="table-wrap movement-scroll" tabindex="0" aria-label="Próximas cobranças projetadas"><table><thead><tr><th>Data prevista</th><th>Descrição</th><th>Forma de pagamento</th><th>Valor</th></tr></thead><tbody>${projectionRows}</tbody></table></div>` : `<div class="empty-inline">Nenhuma cobrança recorrente prevista nos próximos 12 meses.</div>`}</section>`;
+  }
+
+  function renderDebtSummary(period) {
+    const nextPeriod = paymentsFor(period).length ? period : addMonths(period, 1);
+    const nextPayments = paymentsFor(nextPeriod).filter(item => !item.paid);
+    const nextOpen = sumMoney(nextPayments, effectivePayment);
+    const futurePayments = periodsAvailable().filter(month => month > nextPeriod)
+      .flatMap(month => paymentsFor(month)).filter(item => !item.paid);
+    const futureTotal = sumMoney(futurePayments, effectivePayment);
+    const lastEnd = data.installments.map(installmentEnd).filter(Boolean).sort().at(-1);
+    const overdraft = data.overdraft || {};
+    return `<section class="card section-gap"><div class="card-header"><div><h3 class="card-title">Dívidas e compromissos</h3><p class="card-subtitle">Total em aberto a partir de ${esc(monthText(nextPeriod, true))} · ${money(fromCents(toCents(nextOpen) + toCents(futureTotal)))}</p></div></div><div class="debt-grid"><div><span>Curto prazo · ${esc(monthText(nextPeriod, true))}</span><strong>${money(nextOpen)}</strong><small>${nextPayments.length} compromisso(s) em aberto</small></div><div><span>Depois de ${esc(monthText(nextPeriod, true))}</span><strong>${money(futureTotal)}</strong><small>${futurePayments.length} compromisso(s) em aberto</small></div><div><span>Saldo de parcelamentos</span><strong>${money(installmentPersonalTotal())}</strong><small>Somente parcelas sob sua responsabilidade</small></div><div><span>Parcelas até</span><strong>${lastEnd ? esc(monthText(lastEnd, true)) : "—"}</strong><small>Último mês informado entre parcelas ativas</small></div></div><p class="soft-note">Cada período inclui contas, faturas e parcelas previstas em aberto. As parcelas já incluídas em uma fatura contam uma única vez.</p><div class="debt-alert ${overdraft.used > 0 ? "warning" : ""}">${overdraft.limit != null && overdraft.used != null ? `Cheque especial: ${money(overdraft.used)} utilizado de ${money(overdraft.limit)}.` : `Cheque especial não informado.`} <button class="card-link" data-action="edit-overdraft">${overdraft.limit != null ? "Atualizar" : "Informar"} ${icon("arrow")}</button></div></section>`;
+  }
+
+  function renderCardForecast(period) {
+    const periods = invoiceHistoryPeriods();
+    if (!periods.length) return '<section class="card section-gap"><h3 class="card-title">Gastos e compromissos por cartão</h3><div class="empty-inline">Nenhuma fatura ou parcela registrada.</div></section>';
+    const labels = new Map(data.creditLimits.map(card => [card.id, bankName(card.bankId, card.name) + " · " + card.cardName]));
+    const months = periods.map(month => {
+      const invoices = commitmentsFor(month).invoices;
+      for (const item of invoices) if (!labels.has(item.cardId)) labels.set(item.cardId, item.account || item.name);
+      return { month, invoices };
+    });
+    if (!labels.has(view.cardFilter)) view.cardFilter = "todos";
+    const accounts = [...labels.keys()];
+    const filteredAccounts = accounts.filter(key => view.cardFilter === "todos" || key === view.cardFilter);
+    const cardAmountForPeriod = (month, key) => sumMoney(commitmentsFor(month).invoices.filter(item => item.cardId === key), effectivePayment);
+    const bars = months.map(({ month, invoices }) => {
+      const selected = invoices.filter(item => filteredAccounts.includes(item.cardId));
+      return { month, total: sumMoney(selected, effectivePayment), projected: selected.some(item => item.projected) };
+    });
+    const maximum = Math.max(1, ...bars.map((item) => item.total));
+    const table = view.showCardTable ? `<div class="table-wrap card-forecast-table"><table><thead><tr><th>Cartão / mês</th>${bars.map((item) => `<th>${esc(shortMonthText(item.month, true))}</th>`).join("")}</tr></thead><tbody>${filteredAccounts.map((account) => `<tr><td>${esc(labels.get(account))}</td>${bars.map((bar) => { const total = cardAmountForPeriod(bar.month, account); return `<td class="amount-cell">${total ? money(total) : "—"}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div>` : "";
+    return `<section class="card section-gap"><div class="card-header"><div><h3 class="card-title">Gastos e compromissos por cartão</h3><p class="card-subtitle">Valores registrados e previsões conhecidas, por mês. Não representa uma fatura confirmada.</p></div><div class="card-header-actions"><label class="select-wrap"><select class="select-compact" id="card-filter" aria-label="Filtrar cartão"><option value="todos">Todos</option>${accounts.map((account) => `<option value="${esc(account)}" ${view.cardFilter === account ? "selected" : ""}>${esc(labels.get(account))}</option>`).join("")}</select></label><button class="button button-light" data-action="toggle-card-table">${view.showCardTable ? "Ocultar tabela" : "Ver em tabela"}</button></div></div><div class="forecast-legend"><span><i></i>Registrado</span><span class="projected"><i></i>Com parcelas previstas</span></div><div class="card-forecast-chart">${bars.map((item) => `<div class="forecast-column ${item.month === period ? "selected" : ""}"><div class="forecast-bar-wrap"><span class="forecast-bar ${item.projected ? "projected" : ""}" style="height:${item.total ? Math.max(5, item.total / maximum * 100) : 0}%" title="${esc(monthText(item.month, true))}: ${money(item.total)}"></span></div><small>${esc(shortMonthText(item.month, true))}</small></div>`).join("")}</div>${table}<p class="soft-note">Cartões sem limite cadastrado ainda aparecem no filtro se houver histórico. Valores futuros dependem dos compromissos conhecidos; confira a fatura no banco.</p></section>`;
+  }
+
+  function renderCategoryAnalytics(period, extraClass = "") {
+    const rows = knownPersonalExpenses(period);
+    const groups = new Map();
+    for (const item of rows) {
+      const key = categoryById(item.category).parentId || item.category || "uncategorized";
+      groups.set(key, (groups.get(key) || 0) + toCents(analyticsExpenseAmount(item)));
+    }
+    const values = [...groups.entries()].map(([key, amountCents]) => ({ label: categoryLabel(key), amount: fromCents(amountCents), color: categoryById(key).color || "#7c9b91" })).sort((a, b) => b.amount - a.amount);
+    const maximum = Math.max(1, ...values.map((item) => item.amount));
+    return `<section class="card ${extraClass}"><div class="card-header"><div><h3 class="card-title">Gastos por categoria</h3><p class="card-subtitle">${esc(monthText(period, true))} · despesas pessoais</p></div></div>${values.length ? values.map((item) => `<div class="analytics-row"><div><strong>${esc(item.label)}</strong><span>${money(item.amount)}</span></div><div class="progress-track"><div class="progress-fill" style="width:${item.amount / maximum * 100}%;background:${esc(item.color)}"></div></div></div>`).join("") : `<div class="empty-inline">Nenhuma despesa categorizada com valor pessoal conhecido neste mês.</div>`}${rows.some(isEstimatedShare) ? `<p class="soft-note">${rows.filter(isEstimatedShare).length} lançamento(s) sem rateio entram pelo valor integral. Ajuste em “Minha parte” na lista de gastos.</p>` : ""}</section>`;
+  }
+
+  function renderBankAndKindAnalytics(period) {
+    const rows = transactionsIn(period).filter((item) => item.type === "expense");
+    const renderGroup = (title, groups, hint) => {
+      const max = Math.max(1, ...groups.map((item) => item.amount));
+      return `<section class="card"><div class="card-header"><div><h3 class="card-title">${title}</h3><p class="card-subtitle">${hint}</p></div></div>${groups.length ? groups.map((item) => `<div class="analytics-row"><div><strong>${esc(item.label)}</strong><span>${item.count} · ${money(item.amount)}</span></div><div class="progress-track"><div class="progress-fill" style="width:${item.amount / max * 100}%"></div></div></div>`).join("") : `<div class="empty-inline">Sem dados para este mês.</div>`}</section>`;
+    };
+    const byBank = new Map();
+    const byKind = new Map();
+    for (const item of rows) {
+      const bank = item.account || "Sem conta";
+      const bankRow = byBank.get(bank) || { label: bank, count: 0, amountCents: 0 };
+      bankRow.count += 1;
+      bankRow.amountCents += toCents(item.amount || 0);
+      byBank.set(bank, bankRow);
+      const kind = transactionKind(item);
+      const kindRow = byKind.get(kind) || { label: transactionKindLabel(kind), count: 0, amountCents: 0 };
+      kindRow.count += 1;
+      kindRow.amountCents += toCents(item.amount || 0);
+      byKind.set(kind, kindRow);
+    }
+    const bankGroups = [...byBank.values()].map((item) => ({ ...item, amount: fromCents(item.amountCents) })).sort((a, b) => b.amount - a.amount || b.count - a.count);
+    const kindGroups = [...byKind.values()].map((item) => ({ ...item, amount: fromCents(item.amountCents) })).sort((a, b) => b.amount - a.amount || b.count - a.count);
+    return `<div class="grid analytics-grid section-gap">${renderGroup("Por banco ou conta", bankGroups, "Valores originais dos lançamentos, antes de reembolsos")}${renderGroup("Por tipo de lançamento", kindGroups, "Valores originais · tipo ausente no histórico antigo")}</div>`;
+  }
+
+  function renderLargestExpenses(period) {
+    const largest = knownPersonalExpenses(period).sort((a, b) => analyticsExpenseAmount(b) - analyticsExpenseAmount(a)).slice(0, 8);
+    return `<section class="card"><div class="card-header"><div><h3 class="card-title">Maiores gastos</h3><p class="card-subtitle">Os valores estimados usam o total da compra até você informar sua parte.</p></div></div>${largest.length ? `<div class="largest-list">${largest.map((item) => `<div class="largest-row"><div><strong>${esc(item.description)}</strong><small>${esc(item.baseline ? monthText(period, true) : dateText(item.date))}${isEstimatedShare(item) ? " · estimativa" : ""} · ${esc(categoryLabel(item.category))} · ${esc(item.account || "Sem conta")}</small></div><b>${money(analyticsExpenseAmount(item))}</b></div>`).join("")}</div>` : `<div class="empty-inline">Nenhum gasto categorizado com valor conhecido neste mês.</div>`}</section>`;
+  }
+
+  function icon(name) {
+    return cloudBridge.iconMarkup(name);
+  }
+
+  function showToast(message, error = false) {
+    const toast = $("#toast");
+    if (!toast) return;
+    toast.textContent = message;
+    toast.classList.toggle("error", error);
+    toast.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove("show"), 2600);
+  }
+
+  function statusPill(text, type = "neutral") {
+    return `<span class="status-pill ${type}">${esc(text)}</span>`;
+  }
+
+  function expenseStatusText(status) {
+    return ({ paid: ["Pago", "paid"], bill: ["Na fatura", "projected"], due: ["A pagar", ""], received: ["Recebido", "paid"] })[status] || ["Registrado", "neutral"];
+  }
+
+  function dueStatus(item) {
+    if (item.projected) return ["Previsto", "projected"];
+    if (item.paid) return ["Pago", "paid"];
+    if (item.dueDate < localToday()) return ["Vencido", "" ];
+    return ["Em aberto", ""];
+  }
+
+  function chartPeriods(selectedPeriod) {
+    const periods = periodsAvailable();
+    const endIndex = periods.indexOf(selectedPeriod);
+    return endIndex < 0 ? periods.slice(-12) : periods.slice(Math.max(0, endIndex - 11), endIndex + 1);
+  }
+
+  function renderTrendChart(selectedPeriod) {
+    const periods = chartPeriods(selectedPeriod);
+    const values = periods.map(summaryFor);
+    const maxValue = Math.max(100, ...values.flatMap((item) => [item.expenses, item.salary || 0]));
+    const roundedMax = Math.ceil(maxValue / 500) * 500;
+    const halfMax = roundedMax / 2;
+    const axisLabel = (value) => value >= 1000 ? `${(value / 1000).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} mil` : money(value).replace(",00", "");
+    const columns = values.map((item) => {
+      const expenseHeight = item.expenses > 0 ? Math.max(2, (item.expenses / roundedMax) * 100) : 0;
+      const salaryHeight = item.salary > 0 ? Math.max(2, (item.salary / roundedMax) * 100) : 0;
+      return `<div class="chart-column ${item.period === selectedPeriod ? "selected" : ""}" title="${esc(monthText(item.period, true))}: gastos ${esc(money(item.expenses))}${item.salary == null ? " · salário sem registro" : ` · salário ${esc(money(item.salary))}`}">
+        <div class="bar-pair">
+          <span class="chart-bar salary ${salaryHeight ? "" : "empty"}" style="height:${salaryHeight}%"></span>
+          <span class="chart-bar expense ${expenseHeight ? "" : "empty"}" style="height:${expenseHeight}%"></span>
+        </div>
+        <span class="chart-month">${esc(shortMonthText(item.period, true))}</span>
+      </div>`;
+    }).join("");
+    return `<div class="chart-area" role="img" aria-label="Gráfico mensal de salário e gastos pessoais">
+      <div class="chart-y-axis"><span>${esc(axisLabel(roundedMax))}</span><span>${esc(axisLabel(halfMax))}</span><span>R$ 0</span></div>
+      <div class="chart-columns">${columns || '<span class="chart-empty">Sem dados mensais</span>'}</div>
+    </div>
+    <div class="chart-footer"><span>Meses mais recentes</span><span>Valores em reais</span></div>`;
+  }
+
+
+  function overviewBalances() {
+    const primaryAccount = data.bankAccounts.find(item => item.id === data.primaryBankAccountId) || data.bankAccounts[0] || null;
+    const secondaryAccounts = data.bankAccounts.filter((item) => item.id !== primaryAccount?.id);
+    const investedBalances = new Set(data.investmentAccounts.map(asset => asset.linkedBalanceId).filter(Boolean));
+    const otherBalances = [
+      ...secondaryAccounts.map(account => ({ label: bankName(account.bankId) + " · " + account.name, amount: account.amount })),
+      ...data.balances.filter(balance => !investedBalances.has(balance.id)).map(balance => ({
+        label: balance.id === "account" ? "Conta sem banco" : balance.name, amount: balance.amount
+      }))
+    ];
+    const otherTotal = sumMoney(otherBalances, balance => balance.amount);
+    const invested = investmentTotal();
+    const netWorth = fromCents(toCents(balanceTotal()) + toCents(sumMoney(data.investmentAccounts.filter((item) => !item.linkedBalanceId), investmentValue)));
+    return { primaryAccount, otherBalances, otherTotal, invested, netWorth };
+  }
+
+  function renderOverview() {
+    const periods = periodsAvailable();
+    if (!periods.includes(view.month)) view.month = view.month < periods[0] ? periods[0] : periods.at(-1);
+    const period = view.month;
+    const summary = summaryFor(period);
+    const nextPeriod = addMonths(period, 1);
+    const nextPayments = paymentTotals(nextPeriod);
+    const rate = changeRate(period);
+    const { primaryAccount, otherBalances, otherTotal, invested, netWorth } = overviewBalances();
+    const overviewCards = data.creditLimits;
+    const receivable = receiveTotals();
+    const payments = paymentsFor(nextPeriod).slice(0, 4);
+    const prevLabel = rate == null ? "sem comparação anterior" : `${Math.abs(rate).toFixed(1).replace(".", ",")}% ${rate < 0 ? "abaixo" : "acima"} do mês anterior`;
+    const rateType = rate == null ? "" : rate < 0 ? "negative" : "";
+    const paymentRows = payments.length ? payments.map((item) => {
+      const status = dueStatus(item);
+      return `<div class="preview-row">
+        <div><div class="preview-name">${esc(item.name)}</div><div class="preview-meta">${esc(item.monthOnly ? shortMonthText(nextPeriod, true) : dateText(item.dueDate))} · ${esc(item.account)}</div></div>
+        <span class="preview-amount">${money(effectivePayment(item))}</span>
+        ${statusPill(status[0], status[1])}
+      </div>`;
+    }).join("") : `<div class="empty-inline">Nenhum pagamento previsto para ${esc(monthText(nextPeriod, true))}.</div>`;
+    const topReceivables = [...receivable.openItems].sort((a, b) => a.person.localeCompare(b.person, "pt-BR"));
+    const grouped = topReceivables.reduce((groups, item) => {
+      groups[item.person] = (groups[item.person] || 0) + toCents(item.amount || 0);
+      return groups;
+    }, {});
+    const people = Object.entries(grouped).map(([person, amountCents], index) => `<div class="person-row">
+      <span class="avatar ${index ? "rose" : ""}">${esc(person.slice(0, 1).toLocaleUpperCase("pt-BR"))}</span>
+      <div class="person-info"><strong>${esc(person)}</strong><small>em aberto</small></div>
+      <span class="person-amount">${money(fromCents(amountCents))}</span>
+    </div>`).join("") || `<div class="empty-inline">Nenhum valor pendente de reembolso.</div>`;
+    const salaryNote = summary.salary == null ? "Renda ainda não registrada" : `Renda ${money(summary.salary)}`;
+    const net = summary.income == null ? null : fromCents(toCents(summary.income) - toCents(summary.expenses));
+    const monthly = commitmentsFor(period);
+    const monthlyCommitment = sumMoney([...monthly.payments, ...monthly.invoices.filter(invoice => invoice.historical)], effectivePayment);
+    const recentItems = transactionsIn(period).sort((a, b) => Number(Boolean(a.baseline)) - Number(Boolean(b.baseline))
+      || b.date.localeCompare(a.date) || Number(b.sourceRow || 0) - Number(a.sourceRow || 0)).slice(0, 6);
+    const recentRows = recentItems.map((item) => {
+      const isIncome = item.type === "income";
+      const amount = item.amount ?? item.personalAmount;
+      const allocationNote = !isIncome && normalizedAllocation(item) === "other" ? " · de terceiros" : !isIncome && normalizedAllocation(item) === "shared" ? ` · sua parte ${money(item.personalAmount)}` : "";
+      return `<div class="recent-row"><span class="recent-dot ${isIncome ? "income" : ""}"></span><div class="recent-copy"><strong>${esc(item.description)}</strong><small>${esc(item.account || "Sem conta")} · ${esc(categoryLabel(item.category || "uncategorized"))}${allocationNote}</small></div><span class="recent-amount ${isIncome ? "income" : ""}">${amount == null ? "—" : (isIncome ? "+" : "−") + money(amount)}</span></div>`;
+    }).join("") || `<div class="empty-inline">Ainda não há lançamentos detalhados neste mês.</div>`;
+    const budgetTotal = budgetTotalFor(period);
+    const goal = data.goals[0];
+    const mascotMessages = ["Um passo de cada vez também conta. Você está organizando seu caminho.", "Cada registro ajuda a enxergar melhor as escolhas do mês.", "Pequenos avanços somam. Continue no seu ritmo."];
+    const mascotText = mascotMessages[view.mascotMessage % mascotMessages.length];
+
+    return `<section class="page-intro">
+      <div><h2>Seu dinheiro, sem complicação.</h2><p>Resumo de ${esc(monthText(period, true))}, com os próximos passos e os movimentos registrados.</p></div>
+      ${monthNavigationMarkup(period, "overview", "Mês do resumo")}
+    </section>
+    <section class="quick-overview section-gap"><div class="quick-balance"><span class="quick-label">Saldo da conta principal</span><strong>${money(primaryAccount?.amount || 0)}</strong><span class="quick-account-name">${primaryAccount ? `${esc(bankName(primaryAccount.bankId))} · ${esc(primaryAccount.name)}` : "Cadastre uma conta principal em Contas e cartões"}</span></div><div class="quick-details">
+      <details class="other-balances"><summary class="quick-detail"><span>Outros saldos</span><strong>${money(otherTotal)}</strong></summary>
+        ${otherBalances.length ? otherBalances.map(balance => `<div class="quick-detail"><span>${esc(balance.label)}</span><strong>${money(balance.amount)}</strong></div>`).join("") : '<p class="helper-copy">Nenhum outro saldo cadastrado.</p>'}
+      </details>
+      <div class="quick-detail"><span>Saldo de investimentos</span><strong>${money(invested)}</strong></div>
+      <div class="quick-total"><span>Saldo total</span><strong>${money(netWorth)}</strong></div>
+    </div></section>
+    ${overviewCards.length ? `<section class="quick-cards-section section-gap"><div class="card-header"><div><h3 class="card-title">Cartões</h3><p class="card-subtitle">Faturas de ${esc(monthText(period, true))} · limites de hoje.</p></div><button class="card-link" data-page="balances">Gerenciar ${icon("arrow")}</button></div><div class="quick-card-grid">${overviewCards.map((card, index) => { const { invoices, total, dueDates } = cardInvoiceSummary(monthly, card.id);
+      const dueLabel = invoices.length ? dueDates || "Sem vencimento registrado" : "Sem fatura neste mês";
+      return `<article class="quick-card"><button type="button" class="invoice-trigger" data-action="mini-invoice" data-id="${esc(card.id)}" title="Abrir Mini Fatura de ${esc(monthText(period, true))}" aria-haspopup="dialog" aria-label="Mini Fatura de ${esc(card.cardName || card.name)} em ${esc(monthText(period))}"></button><div class="quick-card-head"><span>${esc(card.cardName || `Cartão ${bankName(card.bankId, card.name)}`)}</span>${index === 0 ? `<b>Principal</b>` : ""}</div><small>${esc(bankName(card.bankId, card.name))}</small><div class="quick-card-available"><strong>${money(total)}</strong><span>Fatura de ${esc(shortMonthText(period, true))}</span></div><div class="quick-card-meta"><span>Disponível ${money(card.available)}</span><span>Usado ${money(card.used)}</span></div><small>${dueDates ? "Vencimento · " : ""}${esc(dueLabel)}</small></article>`; }).join("")}</div></section>` : ""}
+    ${renderCostOfLiving()}
+    <div class="grid metric-grid">
+      <article class="metric-card"><div class="metric-top"><span class="metric-label">Receitas do mês</span><span class="metric-icon blue">${icon("coins")}</span></div><div class="metric-value">${summary.income == null ? "—" : money(summary.income)}</div><div class="metric-foot"><span>${summary.income == null ? "Informe entradas no app" : "Receitas registradas"}</span></div></article>
+      <article class="metric-card"><div class="metric-top"><span class="metric-label">Despesas pessoais</span><span class="metric-icon warm">${icon("receipt")}</span></div><div class="metric-value">${money(summary.expenses)}</div><div class="metric-foot"><span class="${rateType}">${esc(prevLabel)}</span><span class="quiet-badge">${summary.status === "parcial" ? "parcial" : summary.status === "projeção" ? "projeção" : "realizado"}</span></div></article>
+      <article class="metric-card"><div class="metric-top"><span class="metric-label">Resultado do mês</span><span class="metric-icon pink">${icon("trend")}</span></div><div class="metric-value">${net == null ? "—" : money(net)}</div><div class="metric-foot"><span>${net == null ? "Sem receita informada" : "Receitas menos despesas"}</span></div></article>
+      <article class="metric-card"><div class="metric-top"><span class="metric-label">Patrimônio registrado</span><span class="metric-icon">${icon("wallet")}</span></div><div class="metric-value">${money(netWorth)}</div><div class="metric-foot"><span>Contas, carteira e investimentos</span></div></article>
+    </div>
+
+    <div class="summary-strip metrics-four"><div class="summary-mini"><span>A pagar · ${esc(shortMonthText(nextPeriod, true))}</span><strong>${money(nextPayments.open)}</strong></div><div class="summary-mini"><span>A receber</span><strong>${money(receivable.open)}</strong></div><div class="summary-mini"><span>Investimentos e reserva</span><strong>${money(invested)}</strong></div><div class="summary-mini"><span>Limite mensal ${budgetTotal ? "disponível" : "não definido"}</span><strong>${budgetTotal ? money(budgetTotal) : "—"}</strong></div></div>
+
+    <div class="grid dashboard-grid">
+      <section class="card chart-card">
+        <div class="card-header"><div><h3 class="card-title">Como seus gastos estão mudando</h3><p class="card-subtitle">Gastos pessoais comparados ao salário registrado.</p></div><span class="status-pill neutral">${esc(salaryNote)}</span></div>
+        <div class="chart-legend"><span class="legend-item"><i class="legend-dot"></i>Gastos</span><span class="legend-item"><i class="legend-dot salary"></i>Salário</span></div>
+        ${renderTrendChart(period)}
+      </section>
+      ${renderCategoryAnalytics(period, "category-card")}
+    </div>
+
+    <div class="grid lower-grid">
+      <section class="card">
+        <div class="card-header"><div><h3 class="card-title">Pagamentos a caminho</h3><p class="card-subtitle">${esc(monthText(nextPeriod, true))} · previsão líquida, sem duplicidades</p></div><button class="card-link" data-page="commitments">Ver todos ${icon("arrow")}</button></div>
+        <div class="payment-preview">${paymentRows}</div>
+        ${payments.length ? `<div class="total-line"><span>Total em aberto no mês</span><strong>${money(nextPayments.open)}</strong></div>` : ""}
+      </section>
+      <section class="card">
+        <div class="card-header"><div><h3 class="card-title">Valores a receber</h3><p class="card-subtitle">Acompanhe reembolsos pendentes.</p></div><button class="card-link" data-page="commitments" data-tab="receivables">Detalhes ${icon("arrow")}</button></div>
+        <div class="people-list">${people}</div>
+        <div class="total-line"><span>Total em aberto</span><strong>${money(receivable.open)}</strong></div>
+        <p class="soft-note">Valores já recebidos ficam no histórico e não entram neste total em aberto.</p>
+      </section>
+    </div>
+
+    <section class="card section-gap">
+      <div class="card-header"><div><h3 class="card-title">Parcelas futuras</h3><p class="card-subtitle">O compromisso mensal inclui contas e faturas. As parcelas abaixo já fazem parte desse total.</p></div><button class="card-link" data-page="commitments" data-tab="installments">Ver parcelas ${icon("arrow")}</button></div>
+      <div class="summary-strip" style="margin:0">
+        <div class="summary-mini"><span>Parcelas restantes no total</span><strong>${money(installmentTotal())}</strong></div>
+        <div class="summary-mini"><span>Compromisso mensal em ${esc(shortMonthText(period, true))}</span><strong>${money(monthlyCommitment)}</strong><small>Parcelas do mês · ${money(monthly.installments)}</small></div>
+        <div class="summary-mini"><span>Disponível nos cartões</span><strong>${money(creditTotals().available)}</strong></div>
+      </div>
+    </section>
+
+    <div class="grid lower-grid section-gap">
+      <section class="card recent-card"><div class="card-header"><div><h3 class="card-title">Movimentações recentes</h3><p class="card-subtitle">Movimentos registrados no mês selecionado.</p></div><button class="card-link" data-page="expenses">Ver lançamentos ${icon("arrow")}</button></div><div class="recent-list">${recentRows}</div></section>
+      <section class="card mascot-card"><div class="mascot-avatar" aria-hidden="true">🐱</div><div><span class="eyebrow-small">LEMBRETE DO SEU COMPANHEIRO</span><p>${esc(mascotText)}</p>${goal ? `<small>Meta em foco: ${esc(goal.name)} · ${Math.min(100, Math.round((goalCurrent(goal) / Math.max(Number(goal.target || 1), 1)) * 100))}% concluída</small>` : `<small>${budgetTotal ? `Limite planejado para este mês: ${money(budgetTotal)}.` : "Adicione uma meta ou um limite mensal quando quiser."}</small>`}</div><button class="small-action mascot-next" data-action="mascot-next" aria-label="Outra mensagem">${icon("spark")}</button></section>
+    </div>
+    <div class="grid lower-grid section-gap">${renderFinancialHealth(period)}${renderFinancialInsights(period)}</div>
+    ${renderCardForecast(period)}
+    ${renderDebtSummary(period)}`;
+  }
+
+  function ownershipLabel(item) {
+    return ({ income: "Receita", me: "Minha parte", shared: "Dividido", other: "Terceiros", unknown: "A classificar" })[normalizedAllocation(item)];
+  }
+
+  function renderTransactionsTable(items) {
+    if (!items.length) {
+      return `<div class="empty-state"><span class="empty-art">${icon("receipt")}</span><h3>Nenhum lançamento neste filtro</h3><p>Os registros importados e os novos lançamentos aparecem aqui. Você pode ajustar categorias diretamente na lista.</p><button class="button button-primary" data-action="add-transaction">${icon("plus")} Adicionar lançamento</button></div>`;
+    }
+    const rowArray = [...items].sort((a, b) => b.date.localeCompare(a.date) || Number(b.sourceRow || 0) - Number(a.sourceRow || 0));
+    const rows = rowArray.map((item) => {
+      const ownership = ownershipLabel(item);
+      const status = expenseStatusText(item.status);
+      const personal = item.type === "income" ? item.amount : item.personalAmount;
+      const imported = Boolean(item.baseline);
+      const dateLabel = item.datePrecision === "month" || item.datePrecision === "cycle" ? monthText(transactionPeriod(item), true) : dateText(item.date);
+      const linkedCard = item.cardId ? data.creditLimits.find((card) => card.id === item.cardId) : null;
+      const accountLabel = linkedCard ? `${bankName(linkedCard.bankId, linkedCard.name)} · ${linkedCard.cardName}` : item.account || "Sem conta";
+      return `<tr>
+        <td class="check-cell"><label class="transaction-check" title="Selecionar ${esc(item.description)}"><input type="checkbox" data-transaction-check value="${esc(item.id)}" ${view.selectedTransactions.includes(item.id) ? "checked" : ""}><span></span></label></td>
+        <td class="payment-date"><span class="date-day">${esc(dateLabel)}</span>${imported ? '<span class="sub-cell">data mensal</span>' : ""}</td>
+        <td><strong>${esc(item.description)}</strong><span class="sub-cell">${esc(accountLabel)}${imported ? " · planilha" : " · app"}${item.invoiceDueDate ? ` · fatura vence ${esc(dateText(item.invoiceDueDate))}` : ""}</span></td>
+        <td>${item.type === "income" ? '<span class="status-pill paid">Receita</span>' : `<select class="inline-select" data-transaction-category data-id="${esc(item.id)}" aria-label="Categoria de ${esc(item.description)}">${categoryOptions(item.category || "uncategorized")}</select>`}</td>
+        <td><select class="inline-select" data-transaction-kind data-id="${esc(item.id)}" aria-label="Tipo de ${esc(item.description)}">${[["unknown", "Sem tipo"], ["credit", "Crédito"], ["transfer", "Transferência"], ["pix", "Pix"], ["debit", "Débito"], ["fee", "Tarifa"], ["other", "Outro"]].map(([value, label]) => `<option value="${value}" ${transactionKind(item) === value ? "selected" : ""}>${label}</option>`).join("")}</select></td>
+        <td><span class="ownership-label">${esc(ownership)}</span></td>
+        <td class="amount-cell">${money(item.amount)}${item.type === "expense" && normalizedAllocation(item) === "unknown" ? '<span class="sub-cell">Parte não informada</span>' : item.type === "expense" && personal !== item.amount ? `<span class="sub-cell">Sua parte ${money(personal)}</span>` : ""}</td>
+        <td>${imported ? statusPill(item.status === "forecast" ? "Previsto" : "Histórico", item.status === "forecast" ? "projected" : "neutral") : statusPill(status[0], status[1])}</td>
+        <td><div class="table-actions">${imported && item.type === "expense" ? `<button class="card-link" data-action="edit-share" data-id="${esc(item.id)}">Minha parte</button>` : `<button class="small-action" data-action="edit-transaction" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.description)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-transaction" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.description)}">${icon("trash")}</button>`}</div></td>
+      </tr>`;
+    }).join("");
+    return `<div class="table-wrap"><table><thead><tr><th></th><th>Data</th><th>Descrição</th><th>Categoria</th><th>Tipo</th><th>Quem</th><th>Valor</th><th>Situação</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+
+  function renderExpenses() {
+    const period = view.expenseMonth;
+    const summary = summaryFor(period);
+    const all = transactionsIn(period);
+    const query = view.expenseSearch.trim().toLocaleLowerCase("pt-BR");
+    const bankOptions = [...new Map(data.transactions.filter((item) => item.account).map((item) => [bankKey(item.account), item.account])).values()].sort((a, b) => a.localeCompare(b, "pt-BR"));
+    const filtered = all.filter((item) => {
+      const matchesQuery = !query || `${item.description} ${item.account} ${item.note || ""}`.toLocaleLowerCase("pt-BR").includes(query);
+      const allocation = normalizedAllocation(item);
+      const matchesGroup = view.expenseGroup === "todos" || (item.type === "income" ? view.expenseGroup === "receitas" : allocation === view.expenseGroup);
+      const matchesCategory = view.expenseCategory === "todas" || (item.type === "expense" && [(item.category || "uncategorized"), categoryById(item.category).parentId].includes(view.expenseCategory));
+      const matchesBank = view.expenseBank === "todos" || bankKey(item.account) === view.expenseBank;
+      const matchesKind = view.expenseKind === "todos" || transactionKind(item) === view.expenseKind;
+      return matchesQuery && matchesGroup && matchesCategory && matchesBank && matchesKind;
+    });
+    const net = summary.income == null ? null : fromCents(toCents(summary.income) - toCents(summary.expenses));
+    const unclassifiedCount = all.filter((item) => item.type === "expense" && (item.category || "uncategorized") === "uncategorized").length;
+    const importedCount = all.filter((item) => item.baseline).length;
+    const banner = importedCount ? `<div class="imported-banner section-gap">${icon("info")}<span>Os ${importedCount} registros históricos importados ajudam na consulta e na classificação. Eles não são somados novamente ao total-base; somente lançamentos feitos no app alteram o resumo. ${unclassifiedCount ? `${unclassifiedCount} item(ns) ainda estão sem categoria.` : "Todos os itens deste mês têm categoria."}</span></div>` : "";
+    const selectedVisible = filtered.filter((item) => view.selectedTransactions.includes(item.id)).length;
+    return `<section class="page-intro"><div><h2>Gastos, receitas e histórico</h2><p>Registre e consulte os movimentos financeiros do app.</p></div><div class="page-intro-actions">${unclassifiedCount ? `<button class="button button-light" data-action="select-uncategorized">Classificar sem categoria · ${unclassifiedCount}</button>` : ""}<button class="button button-light" data-action="add-category">${icon("plus")} Nova subcategoria</button><button class="button button-primary" data-action="add-transaction">${icon("plus")} Novo lançamento</button></div></section>
+      <div class="toolbar"><div class="toolbar-group"><div class="select-wrap"><select class="select-compact" id="expense-month" aria-label="Filtrar mês">${periodOptions(period)}</select></div><div class="select-wrap"><select class="select-compact" id="expense-group" aria-label="Filtrar quem pagou"><option value="todos" ${view.expenseGroup === "todos" ? "selected" : ""}>Todos os responsáveis</option><option value="me" ${view.expenseGroup === "me" ? "selected" : ""}>Minha parte</option><option value="unknown" ${view.expenseGroup === "unknown" ? "selected" : ""}>A classificar</option><option value="shared" ${view.expenseGroup === "shared" ? "selected" : ""}>Divididos</option><option value="other" ${view.expenseGroup === "other" ? "selected" : ""}>Terceiros</option><option value="receitas" ${view.expenseGroup === "receitas" ? "selected" : ""}>Receitas</option></select></div><div class="select-wrap"><select class="select-compact" id="expense-category" aria-label="Filtrar categoria"><option value="todas" ${view.expenseCategory === "todas" ? "selected" : ""}>Todas as categorias</option>${data.categories.map((category) => `<option value="${esc(category.id)}" ${view.expenseCategory === category.id ? "selected" : ""}>${esc(categoryLabel(category.id))}</option>`).join("")}</select></div><div class="select-wrap"><select class="select-compact" id="expense-bank" aria-label="Filtrar banco ou conta"><option value="todos">Todos os bancos</option>${bankOptions.map((bank) => `<option value="${esc(bankKey(bank))}" ${view.expenseBank === bankKey(bank) ? "selected" : ""}>${esc(bank)}</option>`).join("")}</select></div><div class="select-wrap"><select class="select-compact" id="expense-kind" aria-label="Filtrar tipo de lançamento"><option value="todos">Todos os tipos</option>${[["credit", "Crédito"], ["transfer", "Transferência"], ["pix", "Pix"], ["debit", "Débito"], ["fee", "Tarifa"], ["other", "Outro"], ["unknown", "Sem tipo"]].map(([value, label]) => `<option value="${value}" ${view.expenseKind === value ? "selected" : ""}>${label}</option>`).join("")}</select></div></div><div class="search-box">${icon("search")}<input class="search-input" id="expense-search" value="${esc(view.expenseSearch)}" placeholder="Buscar lançamento..." aria-label="Buscar lançamento"></div></div>
+      ${selectedVisible ? `<div class="bulk-toolbar"><strong>${selectedVisible} selecionado(s)</strong><div class="toolbar-group"><div class="select-wrap"><select class="select-compact" id="bulk-category" aria-label="Categoria para os selecionados"><option value="" ${view.bulkCategory ? "" : "selected"}>Escolha uma categoria</option>${data.categories.map((category) => `<option value="${esc(category.id)}" ${category.id === view.bulkCategory ? "selected" : ""}>${esc(categoryLabel(category.id))}</option>`).join("")}</select></div><button class="button button-primary" data-action="apply-category">Aplicar aos selecionados</button><button class="button button-quiet" data-action="clear-selection">Limpar</button></div></div>` : ""}
+      <div class="summary-strip metrics-four"><div class="summary-mini"><span>Gastos pessoais</span><strong>${money(summary.expenses)}</strong></div><div class="summary-mini"><span>Receitas</span><strong>${summary.income == null ? "—" : money(summary.income)}</strong></div><div class="summary-mini"><span>Resultado</span><strong>${net == null ? "—" : money(net)}</strong></div><div class="summary-mini"><span>Sem categoria</span><strong>${unclassifiedCount}</strong></div></div>
+      ${banner}
+      <div class="grid analytics-grid section-gap">${renderCategoryAnalytics(period)}${renderLargestExpenses(period)}</div>
+      ${renderBankAndKindAnalytics(period)}
+      <section class="card table-card section-gap"><div class="table-heading"><div><h3>Movimentações detalhadas</h3><p>${filtered.length} ${filtered.length === 1 ? "registro" : "registros"}${all.length !== filtered.length ? ` · ${all.length} no mês` : ""}</p></div><button class="button button-light" data-action="add-transaction">${icon("plus")} Adicionar</button></div>${renderTransactionsTable(filtered)}</section>`;
+  }
+
+  function renderPaymentTable(items) {
+    if (!items.length) return `<div class="empty-state"><span class="empty-art">${icon("calendar")}</span><h3>Nenhum pagamento neste mês</h3><p>Cadastre uma conta ou fatura para acompanhar o vencimento e o status de pagamento.</p><button class="button button-primary" data-action="add-payment">${icon("plus")} Adicionar pagamento</button></div>`;
+    const rows = items.map((item) => {
+      const status = dueStatus(item);
+      const raw = Number(item.amount || 0);
+      const included = effectivePayment(item);
+      if (item.virtual) return `<tr><td>${esc(item.monthOnly ? shortMonthText(periodOf(item.dueDate), true) : dateText(item.dueDate))}</td><td><strong>${esc(item.name)}</strong><span class="sub-cell">${esc(item.account)}</span></td><td class="amount-cell">${money(included)}</td><td>${statusPill("Previsto", "projected")}</td><td class="amount-cell"><button class="card-link" data-tab="installments">Ver parcelas</button></td></tr>`;
+      return `<tr>
+        <td class="payment-date"><span class="date-day">${esc(fromISO(item.dueDate)?.toLocaleDateString("pt-BR", { day: "2-digit" }) || "—")}</span><span class="date-month">${esc(dateText(item.dueDate))}</span></td>
+        <td><strong>${esc(item.name)}</strong><span class="sub-cell">${esc(item.account || "Sem conta")}</span>${item.autoCardInvoice ? '<span class="sub-cell">Gerada automaticamente pelas compras no cartão</span>' : ""}</td>
+        <td class="amount-cell"><span class="split-amount"><strong>${money(included)}</strong>${item.projected ? `<small>Inclui parcelas previstas</small>` : raw !== included ? `<small>do original <em>${money(raw)}</em></small>` : ""}</span></td>
+        <td>${statusPill(status[0], status[1])}</td>
+        <td><div class="table-actions"><button class="button button-quiet" data-action="toggle-payment" data-id="${esc(item.id)}">${icon("check")} ${item.paid ? "Reabrir" : "Marcar pago"}</button>${item.autoCardInvoice ? "" : `<button class="small-action" data-action="edit-payment" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-payment" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.name)}">${icon("trash")}</button>`}</div></td>
+      </tr>`;
+    }).join("");
+    return `<div class="table-wrap"><table><thead><tr><th>Vencimento</th><th>Conta / compromisso</th><th>Valor previsto</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+
+  function cardInvoiceSummary(month, cardId) {
+    const invoices = month.invoices.filter(item => item.cardId === cardId);
+    const dates = invoices.filter(item => !item.monthOnly && item.dueDate).map(item => dateText(item.dueDate));
+    return { invoices, total: sumMoney(invoices, effectivePayment), dueDates: [...new Set(dates)].join(", ") };
+  }
+
+  function openMiniInvoice(cardId) {
+    const card = data.creditLimits.find(item => item.id === cardId);
+    if (!card) return;
+    const month = commitmentsFor(view.month);
+    const { invoices, total, dueDates } = cardInvoiceSummary(month, cardId);
+    const group = month.cardGroups.get(cardId);
+    const lines = (group?.purchases || []).slice().sort((a,b) => a.date.localeCompare(b.date)).map(item => ({
+      name: item.description, amount: item.amount,
+      label: item.datePrecision === "month" || item.datePrecision === "cycle" ? "Compra importada" : dateText(item.date)
+    }));
+    if (!invoices.length || invoices.some(item => !item.paid)) {
+      for (const plan of group?.plans || []) lines.push({ name: plan.name, amount: plan.monthlyAmount, label: "Parcela prevista" });
+    }
+    const adjustment = toCents(total) - toCents(sumMoney(lines, line => line.amount));
+    if (adjustment) lines.push({ name: "Diferença para o total registrado", amount: fromCents(adjustment), label: "Conciliação da fatura" });
+    $("#mini-invoice-subtitle").textContent = (card.cardName || card.name) + " · " + monthText(view.month, true);
+    $("#mini-invoice-body").innerHTML = `<dl class="invoice-facts"><div><dt>Vencimento</dt><dd>${esc(dueDates || "Sem data registrada")}</dd></div><div><dt>Limite disponível hoje</dt><dd>${money(card.available)}</dd></div><div><dt>Limite utilizado hoje</dt><dd>${money(card.used)}</dd></div></dl>
+      <h3>Compras e parcelas</h3>${lines.length ? `<ul class="invoice-lines">${lines.map(line => `<li><div><strong>${esc(line.name)}</strong><small>${esc(line.label)}</small></div><span>${money(line.amount)}</span></li>`).join("")}</ul>` : '<p class="empty-inline">Nenhuma compra ou parcela registrada neste mês.</p>'}
+      <div class="quick-total"><span>Total da fatura</span><strong>${money(total)}</strong></div>`;
+    $("#mini-invoice").showModal();
+  }
+
+  function invoiceStatusLabel(item) {
+    return item.projected ? "Com parcelas previstas" : item.historical ? "Histórica importada" : item.paid ? "Paga" : "Em aberto";
+  }
+
+  function renderInvoiceHistory() {
+    const periods = invoiceHistoryPeriods();
+
+    if (!periods.includes(view.invoiceHistoryMonth)) view.invoiceHistoryMonth = periods.find(month => month >= view.invoiceHistoryMonth) || periods.at(-1) || periodOf(localToday());
+    const invoices = commitmentsFor(view.invoiceHistoryMonth).invoices;
+    const totalCents = invoices.reduce((sum, item) => sum + toCents(effectivePayment(item)), 0);
+    const rows = invoices.map((item) => {
+      const card = data.creditLimits.find((entry) => entry.id === item.cardId);
+      const label = invoiceStatusLabel(item);
+      const status = item.projected || item.historical ? "neutral" : item.paid ? "paid" : "";
+      return `<tr><td>${esc(item.monthOnly ? shortMonthText(view.invoiceHistoryMonth, true) : dateText(item.dueDate))}</td><td><strong>${esc(card?.cardName || item.name)}</strong><span class="sub-cell">${esc(bankName(card?.bankId || item.bankId, item.account))}</span></td><td class="amount-cell">${money(fromCents(toCents(effectivePayment(item))))}</td><td>${statusPill(label, status)}</td></tr>`;
+    }).join("");
+    return `${invoices.length ? `<div class="toolbar">${monthNavigationMarkup(view.invoiceHistoryMonth, "invoice-history", "Mês do histórico de faturas", periods)}</div>` : ""}${invoices.length ? `<div class="summary-strip"><div class="summary-mini"><span>Faturas no período</span><strong>${invoices.length}</strong></div><div class="summary-mini"><span>Total registrado ou projetado</span><strong>${money(fromCents(totalCents))}</strong></div><div class="summary-mini"><span>Em aberto</span><strong>${money(fromCents(invoices.filter((item) => !item.paid && !item.historical).reduce((sum, item) => sum + toCents(effectivePayment(item)), 0)))}</strong></div></div><section class="card table-card"><div class="table-heading"><div><h3>Histórico de faturas</h3><p>${esc(monthText(view.invoiceHistoryMonth, true))} · faturas importadas, cadastradas e projetadas.</p></div></div><div class="table-wrap"><table><thead><tr><th>Vencimento</th><th>Cartão</th><th>Valor da fatura</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table></div></section>` : `<section class="card empty-state invoice-empty"><span class="empty-art">${icon("calendar")}</span><h3>Nenhum registro de fatura encontrado para este período</h3><p>As faturas serão acumuladas automaticamente a partir das compras registradas em cada cartão.</p></section>`}`;
+  }
+
+  function invoiceHistoryPeriods() {
+    return periodsAvailable().filter(period => commitmentsFor(period).invoices.length > 0);
+  }
+
+  function renderReceivables() {
+    const totals = receiveTotals();
+    if (!data.receivables.length) return `<div class="empty-state"><span class="empty-art">${icon("coins")}</span><h3>Nenhum valor a receber</h3><p>Adicione um reembolso ou uma despesa dividida para acompanhar o que falta voltar para você.</p><button class="button button-primary" data-action="add-receivable">${icon("plus")} Adicionar valor</button></div>`;
+    const filters = [{ id: "pending", label: "Pendentes" }, { id: "paid", label: "Pagos" }, { id: "all", label: "Todos" }];
+    const filteredReceivables = data.receivables.filter((item) => view.receivableFilter === "all"
+      || (view.receivableFilter === "paid" ? item.paid : !item.paid));
+    const rows = [...filteredReceivables].sort((a, b) => Number(a.paid) - Number(b.paid) || a.person.localeCompare(b.person, "pt-BR")).map((item) => `<tr>
+      <td><strong>${esc(item.person)}</strong></td><td>${esc(item.description || "Reembolso")}</td>
+      <td class="amount-cell">${money(item.amount)}</td><td>${item.dueDate ? esc(dateText(item.dueDate)) : "<span class='sub-cell'>Sem vencimento</span>"}</td>
+      <td>${item.paid ? statusPill("Pago", "paid") : statusPill("Em aberto", "")}</td>
+      <td><div class="table-actions"><button class="button button-quiet" data-action="toggle-receivable" data-id="${esc(item.id)}">${icon("check")} ${item.paid ? "Reabrir" : "Recebido"}</button><button class="small-action" data-action="edit-receivable" data-id="${esc(item.id)}" aria-label="Editar valor a receber">${icon("edit")}</button><button class="small-action danger" data-action="delete-receivable" data-id="${esc(item.id)}" aria-label="Excluir valor a receber">${icon("trash")}</button></div></td>
+    </tr>`).join("");
+    return `<div class="summary-strip"><div class="summary-mini"><span>Em aberto</span><strong>${money(totals.open)}</strong></div><div class="summary-mini"><span>Total registrado</span><strong>${money(totals.all)}</strong></div><div class="summary-mini"><span>Registros pendentes</span><strong>${totals.openItems.length}</strong></div></div>
+      <section class="card table-card"><div class="table-heading"><div><h3>Reembolsos e despesas divididas</h3><p>Valores já recebidos ficam no histórico e saem do total em aberto.</p></div><button class="button button-light" data-action="add-receivable">${icon("plus")} Adicionar</button></div><div class="tabs receivable-filters" role="tablist" aria-label="Filtrar valores a receber">${filters.map((filter) => `<button class="tab-button ${view.receivableFilter === filter.id ? "active" : ""}" type="button" data-receivable-filter="${filter.id}">${filter.label}</button>`).join("")}</div>${rows ? `<div class="table-wrap"><table><thead><tr><th>Pessoa</th><th>Descrição</th><th>Valor</th><th>Prazo</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-inline">Nenhum valor ${view.receivableFilter === "paid" ? "pago" : "pendente"} neste filtro.</div>`}</section>
+      <div class="note-inline section-gap">${icon("info")}<span>O total registrado é ${money(totals.all)}. Desse valor, ${money(totals.open)} ainda está pendente.</span></div>`;
+  }
+
+  function renderInstallments() {
+    const active = data.installments.filter((item) => item.remainingCount > 0);
+    const period = view.planMonth;
+    const monthly = installmentMonthlyTotal(period);
+    const rows = data.installments.length ? data.installments.map((item) => {
+      const closed = !item.remainingCount;
+      return `<tr>
+        <td data-label="Compra"><strong>${esc(item.name)}</strong><span class="sub-cell">${esc(item.account || "Sem cartão")}</span></td>
+        <td data-label="Restantes" class="amount-cell">${item.remainingCount || 0} ${item.remainingCount === 1 ? "parcela" : "parcelas"}</td>
+        <td data-label="Parcela" class="amount-cell">${money(item.monthlyAmount || 0)}</td>
+        <td data-label="Saldo restante" class="amount-cell">${money(item.remainingAmount || 0)}</td>
+        <td data-label="Responsável">${esc(item.owner || "Eu")}${item.owner && item.owner !== "Eu" ? `<span class="sub-cell">terceiro</span>` : ""}</td>
+        <td data-label="Período">${closed ? statusPill("Encerrado", "neutral") : `${esc(monthText(item.firstDueMonth, true))} — ${esc(monthText(item.endMonth, true))}`}</td>
+        <td data-label="Ações"><div class="table-actions">${closed ? "" : `<button class="button button-quiet" data-action="pay-installment" data-id="${esc(item.id)}">${icon("check")} Marcar paga</button>`}<button class="small-action" data-action="edit-installment" data-id="${esc(item.id)}" aria-label="Editar parcela">${icon("edit")}</button><button class="small-action danger" data-action="delete-installment" data-id="${esc(item.id)}" aria-label="Excluir parcela">${icon("trash")}</button></div></td>
+      </tr>`;
+    }).join("") : "";
+    const periods = [...new Set([...periodsAvailable(), period])].sort();
+    const monthlyValues = periods.filter(month => month >= period).map((item) => ({ period: item, total: installmentMonthlyTotal(item) }));
+    const maximum = Math.max(1, ...monthlyValues.map((item) => item.total));
+    const projection = monthlyValues.filter((item) => item.total > 0).map((item) => `<div class="month-plan"><span class="month-plan-label">${esc(monthText(item.period, true))}</span><div class="month-plan-track"><div class="month-plan-fill" style="width:${(item.total / maximum) * 100}%"></div></div><span class="month-plan-value">${money(item.total)}</span></div>`).join("") || `<div class="empty-inline">Nenhuma parcela prevista neste intervalo.</div>`;
+    return `<div class="installment-hero"><div class="installment-total"><span class="mini-label">Parcelas restantes listadas</span><strong>${money(installmentTotal())}</strong><small>${active.length} parcelamentos em andamento · ${money(installmentPersonalTotal())} associados a você</small></div><div class="monthly-commitment"><span class="mini-label">Compromisso em ${esc(monthText(period, true))}</span><strong>${money(monthly)}</strong><div class="select-wrap"><select class="select-compact" id="plan-month" aria-label="Mês de projeção">${periods.map((item) => `<option value="${item}" ${item === period ? "selected" : ""}>${esc(monthText(item, true))}</option>`).join("")}</select></div></div></div>
+      <div class="grid dashboard-grid"><section class="card"><div class="card-header"><div><h3 class="card-title">Parcelas por mês</h3><p class="card-subtitle">Projeção a partir de ${esc(monthText(period, true))}.</p></div></div>${projection}</section><section class="card"><div class="card-header"><div><h3 class="card-title">Como ler este total</h3><p class="card-subtitle">Parcelas futuras ficam separadas dos pagamentos de fatura.</p></div></div><div class="callout"><strong>Não some esse valor às faturas previstas.</strong><br>As parcelas já fazem parte dos valores de cartão. Aqui elas aparecem para dar visibilidade aos compromissos dos próximos meses. Os responsáveis são informados em cada registro.</div></section></div>
+      <section class="card table-card installment-list section-gap"><div class="table-heading"><div><h3>Parcelamentos</h3><p>${active.length} em andamento${data.installments.length > active.length ? ` · ${data.installments.length - active.length} encerrado(s)` : ""}</p></div><button class="button button-light" data-action="add-installment">${icon("plus")} Adicionar parcela</button></div>${rows ? `<div class="table-wrap"><table><thead><tr><th>Compra</th><th>Restantes</th><th>Por mês</th><th>Valor futuro</th><th>Responsável</th><th>Período</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-inline" style="padding:24px">Nenhum parcelamento cadastrado.</div>`}</section>`;
+  }
+
+  function renderCommitments() {
+    const tab = view.commitmentTab;
+    const tabAction = (key, label) => `<button class="tab-button ${tab === key ? "active" : ""}" data-tab="${key}">${label}</button>`;
+    let body = "";
+    let action = "";
+    if (tab === "payments") {
+      const allPeriods = periodsAvailable().filter(month => paymentsFor(month).length);
+      if (!allPeriods.includes(view.commitmentMonth) && allPeriods.length) view.commitmentMonth = allPeriods[0];
+      const paymentPeriods = allPeriods.length ? allPeriods : [addMonths(periodOf(localToday()), 1)];
+      const ambiguousManualInvoices = data.payments.filter((payment) => !payment.cardId && !payment.autoCardInvoice
+        && periodOf(payment.dueDate) === view.commitmentMonth
+        && data.creditLimits.some((card) => data.creditLimits.filter((other) => other.bankId === card.bankId).length > 1
+          && bankKey(payment.account) === bankKey(bankName(card.bankId, card.name))
+          && data.payments.some((invoice) => invoice.autoCardInvoice && invoice.cardId === card.id
+            && periodOf(invoice.dueDate) === periodOf(payment.dueDate))
+          && (/fatura/i.test(payment.name || "") || bankKey(payment.name) === bankKey(bankName(card.bankId, card.name)))));
+      const totals = paymentTotals(view.commitmentMonth);
+      const payments = paymentsFor(view.commitmentMonth);
+      action = `<button class="button button-primary" data-action="add-payment">${icon("plus")} Novo pagamento</button>`;
+      body = `<div class="toolbar"><div class="toolbar-group"><div class="select-wrap"><select class="select-compact" id="commitment-month" aria-label="Mês de vencimento">${paymentPeriods.map((period) => `<option value="${period}" ${period === view.commitmentMonth ? "selected" : ""}>${esc(monthText(period, true))}</option>`).join("")}</select></div></div></div>
+        <div class="summary-strip"><div class="summary-mini"><span>Previsão líquida do mês</span><strong>${money(totals.planned)}</strong></div><div class="summary-mini"><span>Em aberto</span><strong>${money(totals.open)}</strong></div><div class="summary-mini"><span>Já pagos</span><strong>${money(totals.paid)}</strong></div></div>
+        ${ambiguousManualInvoices.length ? `<div class="note-inline section-gap warning">${icon("info")}<span>${ambiguousManualInvoices.length} fatura(s) manual(is) sem cartão coincide(m) com faturas automáticas em um banco com vários cartões. Confira se os registros representam a mesma fatura para não contar o valor duas vezes.</span></div>` : ""}
+        <section class="card table-card payment-list"><div class="table-heading"><div><h3>Contas e faturas</h3><p>Ordenadas pela data de vencimento.</p></div></div>${renderPaymentTable(payments)}</section>`;
+    } else if (tab === "invoices") {
+      action = "";
+      body = renderInvoiceHistory();
+    } else if (tab === "recurring") {
+      action = `<button class="button button-primary" data-action="add-recurring">${icon("plus")} Nova recorrência</button>`;
+      body = renderRecurringExpenses();
+    } else if (tab === "receivables") {
+      action = `<button class="button button-primary" data-action="add-receivable">${icon("plus")} Novo valor</button>`;
+      body = renderReceivables();
+    } else {
+      action = `<button class="button button-primary" data-action="add-installment">${icon("plus")} Nova parcela</button>`;
+      body = renderInstallments();
+    }
+    return `<section class="page-intro"><div><h2>Compromissos</h2><p>Pagamentos, reembolsos e parcelas futuras em áreas separadas.</p></div><div class="page-intro-actions">${action}</div></section>
+      <div class="commitment-head"><div class="tabs" role="tablist" aria-label="Tipo de compromisso">${tabAction("payments", "Pagamentos")}${tabAction("invoices", "Faturas")}${tabAction("recurring", "Recorrências")}${tabAction("receivables", "A receber")}${tabAction("installments", "Parcelas")}</div><span class="helper-copy">Valores reais e projeções recorrentes ficam separados.</span></div>
+      ${body}`;
+  }
+
+  function renderBalances() {
+    const credits = creditTotals();
+    const accounts = [...data.bankAccounts].sort((a, b) => Number(b.id === data.primaryBankAccountId) - Number(a.id === data.primaryBankAccountId));
+    const configuredAccounts = accounts.map((item) => `<article class="account-card ${item.id === data.primaryBankAccountId ? "primary-account" : ""}"><div class="account-card-top">${bankLogoMarkup(bankName(item.bankId))}<div class="account-card-copy"><span>${esc(bankName(item.bankId))}${item.id === data.primaryBankAccountId ? '<span class="primary-tag">Principal</span>' : ""}</span><strong>${esc(item.name)}</strong></div><div class="table-actions"><button class="small-action" data-action="edit-bank-account" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-bank-account" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.name)}">${icon("trash")}</button></div></div><div class="account-card-bottom"><strong>${money(item.amount)}</strong>${item.id !== data.primaryBankAccountId ? `<button class="card-link" data-action="set-primary-account" data-id="${esc(item.id)}">Definir como principal</button>` : `<span class="helper-copy">Saldo principal</span>`}</div></article>`).join("");
+    const cashBalances = data.balances.filter((item) => item.id !== "account" || Number(item.amount || 0) > 0).map((item) => `<article class="account-card cash-account"><div class="account-card-top"><div class="account-mark">${item.id === "cofrinho" ? "✦" : "R$"}</div><div class="account-card-copy"><span>Dinheiro</span><strong>${esc(item.id === "account" ? "Conta sem banco" : item.name)}</strong></div><button class="small-action" data-action="edit-balances" aria-label="Editar saldos">${icon("edit")}</button></div><div class="account-card-bottom"><strong>${money(item.amount)}</strong><span class="helper-copy">Atualizado manualmente</span></div></article>`).join("");
+    const balanceCards = configuredAccounts + cashBalances;
+    const limitCards = data.creditLimits.map((item, index) => {
+      const institution = bankName(item.bankId, item.name);
+      const percent = item.total ? Math.min(100, Math.max(0, (item.used / item.total) * 100)) : 0;
+      const next = futurePaymentsForCard({ ...item, institution }, view.month);
+      const unassignedPurchases = data.transactions.filter((entry) => entry.cardUsageAppliedCardId === item.id && !entry.invoicePaymentId).length;
+      const end = installmentEndForCard({ ...item, institution });
+      const closingDate = item.closingDate ? dateText(item.closingDate) : "Definir data";
+      const dueDate = item.dueDate ? dateText(item.dueDate) : "Definir data";
+      const invalidCycleDates = Boolean(item.closingDate && item.dueDate && !cardInvoiceDatesValid(item));
+      const nextInvoice = next?.unassigned ? "Há pagamentos sem cartão vinculado" : unassignedPurchases ? `${unassignedPurchases} compra(s) aguardando datas da fatura` : next ? `${money(next.amount)} · ${esc(shortMonthText(next.period, true))}` : "Sem fatura automática pendente";
+      return `<article class="limit-card"><div class="limit-card-top"><div><span class="card-institution">${esc(institution)} ${index === 0 ? '<b class="primary-tag">Cartão Principal</b>' : ""}</span><strong>${esc(item.cardName || `Cartão ${institution}`)}</strong></div>${bankLogoMarkup(institution)}</div><div class="limit-used">Usado ${money(item.used)}</div><div class="limit-value-row"><span>Disponível ${money(item.available)}</span><small>de ${money(item.total)}</small></div><div class="limit-track"><span style="width:${percent}%"></span></div><div class="card-cycle-dates"><div><span>Próximo fechamento</span><strong>${esc(closingDate)}</strong></div><div><span>Próximo vencimento</span><strong>${esc(dueDate)}</strong></div></div><p class="card-cycle-note ${invalidCycleDates ? "warning" : ""}">${invalidCycleDates ? "Essas datas parecem pertencer a ciclos diferentes. Corrija o fechamento ou vencimento para vincular as compras à fatura certa." : "Com as datas preenchidas, compras novas entram na fatura certa e atualizam o limite. Ajuste-as quando o banco alterar o calendário."}</p><div class="card-next-row"><span>Próxima fatura</span><strong>${nextInvoice}</strong></div><div class="card-next-row"><span>Parcelas até</span><strong>${end === "Cartão não vinculado" ? end : end ? esc(monthText(end, true)) : "Sem parcelas futuras"}</strong></div><div class="table-actions account-actions"><button class="small-action" data-action="move-card-up" data-id="${esc(item.id)}" aria-label="Mover ${esc(item.cardName || institution)} para cima" ${index === 0 ? "disabled" : ""}>↑</button><button class="small-action" data-action="move-card-down" data-id="${esc(item.id)}" aria-label="Mover ${esc(item.cardName || institution)} para baixo" ${index === data.creditLimits.length - 1 ? "disabled" : ""}>↓</button><button class="small-action" data-action="edit-card" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.cardName || institution)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-card" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.cardName || institution)}">${icon("trash")}</button></div></article>`;
+    }).join("");
+    return `<section class="page-intro"><div><h2>Contas e cartões</h2><p>Cadastre bancos, contas e cartões para acompanhar seus saldos e limites juntos.</p></div><div class="page-intro-actions"><button class="button button-light" data-action="add-bank-account">${icon("plus")} Conta + cartão</button><button class="button button-primary" data-action="add-card">${icon("plus")} Só cartão</button></div></section>
+      <div class="summary-strip"><div class="summary-mini"><span>Dinheiro registrado</span><strong>${money(balanceTotal())}</strong></div><div class="summary-mini"><span>Limites utilizados</span><strong>${money(credits.used)}</strong></div><div class="summary-mini"><span>Crédito disponível</span><strong>${money(credits.available)}</strong></div></div>
+      <section class="card"><div class="card-header"><div><h3 class="card-title">Contas e saldos</h3><p class="card-subtitle">A conta principal aparece primeiro. O cofrinho e a carteira seguem separados.</p></div><button class="card-link" data-action="edit-overdraft">Cheque especial ${icon("arrow")}</button></div><div class="account-grid">${balanceCards || `<div class="empty-inline">Nenhuma conta bancária cadastrada. Adicione uma conta ou atualize os saldos manuais.</div>`}</div><p class="soft-note">Bancos cadastrados: <button class="inline-link" data-page="settings">gerenciar instituições nas Configurações</button>.</p></section>
+      <section class="card section-gap"><div class="card-header"><div><h3 class="card-title">Cartões</h3><p class="card-subtitle">Cada cartão pode ter seu próprio limite, fatura e parcelas. Informe o fechamento e o vencimento manualmente, conforme o calendário do banco.</p></div><button class="card-link" data-action="add-card">Adicionar cartão ${icon("plus")}</button></div>${limitCards ? `<div class="limit-grid">${limitCards}</div>` : `<div class="empty-state compact-empty"><h3>Nenhum cartão cadastrado</h3><p>Você pode cadastrar um cartão mesmo sem registrar uma conta bancária.</p><button class="button button-primary" data-action="add-card">${icon("plus")} Adicionar só cartão</button></div>`}<div class="total-line"><span>Total utilizado · ${money(credits.used)} de ${money(credits.total)}</span><strong>${((credits.used / Math.max(credits.total, 1)) * 100).toFixed(1).replace(".", ",")}%</strong></div><p class="soft-note">Faturas e parcelas são ligadas ao cartão escolhido nos novos registros. Compromissos antigos podem precisar de vínculo para separar cartões do mesmo banco.</p></section>
+      ${renderDebtSummary(view.month)}
+      <section class="card section-gap overdraft-card"><div class="card-header"><div><h3 class="card-title">Cheque especial</h3><p class="card-subtitle">${data.overdraft?.limit == null ? "Limite ainda não informado." : `${money(data.overdraft.used || 0)} utilizados de ${money(data.overdraft.limit)}.`}</p></div><button class="button button-light" data-action="edit-overdraft">${icon("edit")} Atualizar</button></div></section>`;
+  }
+
+  function renderInvestments() {
+    const assets = data.investmentAccounts;
+    const movements = [...(data.investmentHistory || [])].reverse().sort((a, b) => b.date.localeCompare(a.date));
+    const historyRows = movements.map(entry => `<tr><td>${esc(dateText(entry.date))}</td><td>${esc(entry.assetName)}</td><td>${esc(entry.type)}</td><td>${esc(entry.description)}</td><td class="amount-cell">${money(fromCents(entry.amountCents))}</td></tr>`).join("");
+    const values = assets.map((item) => ({ ...item, value: investmentValue(item) }));
+    const groups = [...new Set(values.map((item) => item.institutionId || data.banks.find((bank) => bankKey(bank.name) === bankKey(item.institution))?.id || "sem-banco"))].map((bankId) => {
+      const groupItems = values.filter((item) => (item.institutionId || data.banks.find((bank) => bankKey(bank.name) === bankKey(item.institution))?.id || "sem-banco") === bankId);
+      const label = bankId === "sem-banco" ? "Sem banco vinculado" : bankName(bankId);
+      const total = sumMoney(groupItems, (item) => item.value);
+      const rows = groupItems.map((item) => `<article class="investment-card"><div class="investment-top"><span class="metric-icon blue">${icon("trend")}</span><div class="investment-actions"><button class="small-action" data-action="edit-investment" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.name)}">${icon("edit")}</button>${item.linkedBalanceId ? "" : `<button class="small-action danger" data-action="delete-investment" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.name)}">${icon("trash")}</button>`}</div></div><span class="investment-kind">${esc(item.type || "Investimento")}</span><h3>${esc(item.name)}</h3><div class="investment-value">${money(item.value)}</div><div class="investment-meta">${esc(bankId === "sem-banco" ? "Escolha um banco cadastrado" : label)}</div>${item.returnRate != null && item.returnRate !== "" ? `<div class="investment-meta">Taxa informada: ${Number(item.returnRate).toLocaleString("pt-BR", { maximumFractionDigits: 2 })}% ao ano</div>` : "<div class='investment-meta'>Rendimento não informado</div>"}${item.note ? `<p class="soft-note">${esc(item.note)}</p>` : ""}</article>`).join("");
+      return `<section class="investment-bank-group"><div class="investment-bank-heading"><div><span class="investment-kind">INSTITUIÇÃO</span><h3>${esc(label)}</h3></div><strong>${money(total)}</strong></div><div class="investment-grid">${rows}</div></section>`;
+    }).join("");
+    const liquid = balanceTotal();
+    const nonCash = sumMoney(assets.filter((item) => !item.linkedBalanceId), investmentValue);
+    return `<section class="page-intro"><div><h2>Investimentos e reservas</h2><p>Acompanhe o valor que você informar, sem presumir rendimentos ou taxas.</p></div><div class="page-intro-actions"><button class="button button-primary" data-action="add-investment">${icon("plus")} Adicionar ativo</button></div></section>
+      <div class="grid metric-grid"><article class="metric-card"><div class="metric-top"><span class="metric-label">Total acompanhado</span><span class="metric-icon">${icon("trend")}</span></div><div class="metric-value">${money(investmentTotal())}</div><div class="metric-foot"><span>${assets.length} ativo(s) ou reserva(s)</span></div></article><article class="metric-card"><div class="metric-top"><span class="metric-label">Dinheiro em contas e carteira</span><span class="metric-icon blue">${icon("wallet")}</span></div><div class="metric-value">${money(liquid)}</div><div class="metric-foot"><span>Conforme os saldos registrados</span></div></article><article class="metric-card"><div class="metric-top"><span class="metric-label">Ativos fora dos saldos</span><span class="metric-icon warm">${icon("coins")}</span></div><div class="metric-value">${money(nonCash)}</div><div class="metric-foot"><span>Não inclui a reserva já vinculada</span></div></article><article class="metric-card"><div class="metric-top"><span class="metric-label">Reserva de emergência</span><span class="metric-icon pink">${icon("spark")}</span></div><div class="metric-value">${money(data.balances.find((item) => item.id === "cofrinho")?.amount || 0)}</div><div class="metric-foot"><span>Valor atual do cofrinho</span></div></article></div>
+      <section class="card"><div class="card-header"><div><h3 class="card-title">Carteira por instituição</h3><p class="card-subtitle">Selecione um banco cadastrado em cada ativo. O mesmo banco pode concentrar vários investimentos.</p></div></div>${values.length ? `<div class="investment-bank-list">${groups}</div>` : `<div class="empty-state"><span class="empty-art">${icon("trend")}</span><h3>Nenhum ativo cadastrado</h3><p>Adicione o ativo e escolha a instituição que já cadastrou. O valor é sempre informado por você.</p><button class="button button-primary" data-action="add-investment">${icon("plus")} Adicionar ativo</button></div>`}</section>
+      <section class="card table-card section-gap"><div class="table-heading"><h3>Histórico de investimentos</h3>${assets.length ? '<button class="button button-primary" data-action="investment-movement">Registrar movimentação</button>' : ""}</div>${historyRows ? `<div class="table-wrap movement-scroll" tabindex="0" aria-label="Histórico de investimentos"><table><thead><tr><th>Data</th><th>Ativo</th><th>Tipo</th><th>Descrição</th><th>Valor</th></tr></thead><tbody>${historyRows}</tbody></table></div>` : '<div class="empty-inline">Nenhuma movimentação registrada.</div>'}</section>
+      <div class="note-inline section-gap">${icon("info")}<span>Os valores dos ativos são informados por você. O app não estima rentabilidade e não soma investimentos vinculados a saldos novamente ao patrimônio.</span></div>`;
+  }
+
+  function activityTimeText(value) {
+    const date = value ? new Date(value) : null;
+    return date && Number.isFinite(date.getTime()) ? activityDateTime.format(date) : "Data não disponível";
+  }
+
+  function renderActivityLog() {
+    const entries = Array.isArray(data.activityLog) ? data.activityLog.slice(0, 20) : [];
+    if (!entries.length) return `<div class="empty-inline activity-empty">Nenhuma ação registrada ainda. As próximas inclusões, alterações e exclusões aparecerão aqui.</div>`;
+    return `<div class="activity-list">${entries.map((entry) => `<article class="activity-entry"><div class="activity-entry-heading"><span class="activity-action">${esc(entry.action || "Alteração")}</span><strong>${esc(entry.entity || "Dado")}</strong><time datetime="${esc(entry.at || "")}">${esc(activityTimeText(entry.at))}</time></div><strong class="activity-entry-name">${esc(entry.name || "Item sem nome")}</strong>${entry.detail ? `<small>${esc(entry.detail)}</small>` : ""}</article>`).join("")}</div>`;
+  }
+
+  const reportSections = {
+    balances: "Patrimônio e saldos", finances: "Receitas, despesas e custo de vida",
+    cards: "Cartões, limites e faturas", debts: "Dívidas, parcelamentos e recorrências ativas",
+    receivables: "Valores a receber", investments: "Histórico de investimentos"
+  };
+  const reportPeriods = { month: "Mês atual", year: "Ano atual", last12: "Últimos 12 meses", all: "Todo o histórico", custom: "Período personalizado" };
+
+  function reportInterval(preset, start, end, today) {
+    const month = periodOf(today);
+    const year = today.slice(0, 4);
+    const monthEnd = period => addDateMonths(period + "-01", 0, 31);
+    switch (preset) {
+      case "month": return [month + "-01", monthEnd(month)];
+      case "year": return [year + "-01-01", year + "-12-31"];
+      case "last12": return [addMonths(month, -11) + "-01", monthEnd(month)];
+      case "all": {
+        const months = [...periodsAvailable(), ...(data.investmentHistory || []).map(i => periodOf(i.date)).filter(Boolean)].sort();
+        return [months[0] + "-01", monthEnd(months.at(-1))];
+      }
+      case "custom":
+        if (validISODate(start) && validISODate(end) && start <= end) return [start, end];
+    }
+    throw new Error("Informe uma data inicial e uma data final válida, igual ou posterior à inicial.");
+  }
+
+  function reportBalances() {
+    const { primaryAccount, otherBalances, otherTotal, invested, netWorth } = overviewBalances();
+    return {
+      "Posição atual": { "Conta principal": primaryAccount ? bankName(primaryAccount.bankId) + " · " + primaryAccount.name : null,
+        "Saldo principal (BRL)": reportMoney(primaryAccount?.amount ?? 0), "Outros saldos (BRL)": otherTotal,
+        "Investimentos (BRL)": invested, "Saldo total (BRL)": netWorth },
+      "Outras contas e carteira": otherBalances.map(i => ({ Conta: i.label, "Saldo (BRL)": reportMoney(i.amount) }))
+    };
+  }
+
+  function reportMoney(value) {
+    return value == null || value === "" ? null : fromCents(toCents(value));
+  }
+
+  function reportShare(item) {
+    if (item.type !== "expense") return null;
+    const amount = analyticsExpenseAmount(item);
+    return !amount && normalizedAllocation(item) === "unknown" && !item.linkedReceivableId ? null : reportMoney(amount);
+  }
+
+  function reportNature(item) {
+    if (item.type !== "expense") return null;
+    if (item.natureza === "Essencial" || item.natureza === "Estilo de vida") return item.natureza;
+    const category = categoryById(item.category);
+    const root = category.parentId ? categoryById(category.parentId) : category;
+    if (root.group === "essential") return "Essencial";
+    if (root.group === "lifestyle" || root.id === "other") return "Estilo de vida";
+    return "Não classificado";
+  }
+
+  function reportPurchaseFields(item) {
+    if (item.type !== "expense" || !(item.cardId || item.invoiceDueDate || transactionKind(item) === "credit")) return {};
+    const date = !["month", "cycle"].includes(item.datePrecision) && validISODate(item.date) ? item.date : null;
+    const card = data.creditLimits.find(c => c.id === cardKeyFor(item));
+    const due = validISODate(item.invoiceDueDate) ? item.invoiceDueDate : cardInvoiceCycle(card, date)?.dueDate;
+    return { data_compra: date, competencia_fatura: due ? periodOf(due) : null };
+  }
+
+  function reportFinances(months, items) {
+    const monthly = months.map(({ period, transactions, full }) => {
+      const s = summarizeTransactions(period, transactions, full ? monthBase(period) : null);
+      return { Competência: period, "Receitas (BRL)": s.income, "Despesas da Visão Geral (BRL)": s.expenses, Origem: s.status };
+    });
+    const expenses = items.filter(i => i.type === "expense");
+    const stats = costOfLivingStats();
+    return {
+      "Resumo do período": {
+        "Receitas (BRL)": monthly.some(i => i["Receitas (BRL)"] != null) ? sumMoney(monthly, i => i["Receitas (BRL)"]) : null,
+        "Despesas da Visão Geral (BRL)": sumMoney(monthly, i => i["Despesas da Visão Geral (BRL)"]),
+        "Valor integral das despesas detalhadas (BRL)": sumMoney(expenses, i => i.amount),
+        "Minha parte nos detalhes classificados ou estimados (BRL)": sumMoney(expenses, analyticsExpenseAmount),
+        "Despesas com parte pessoal estimada": expenses.filter(i => isEstimatedShare(i) && analyticsExpenseAmount(i) > 0).length,
+        "Despesas sem parte pessoal informada": expenses.filter(i => reportShare(i) == null).length
+      },
+      "Despesas detalhadas por responsabilidade": [...new Set(expenses.map(ownershipLabel))].map(label => {
+        const group = expenses.filter(i => ownershipLabel(i) === label);
+        return { Divisão: label, "Valor integral (BRL)": sumMoney(group, i => i.amount),
+          "Minha parte (BRL)": group.some(i => reportShare(i) != null) ? sumMoney(group, analyticsExpenseAmount) : null };
+      }),
+      "Resumo por competência": monthly,
+      "Despesas detalhadas por natureza": ["Essencial", "Estilo de vida", "Não classificado"].map(natureza => {
+        const group = expenses.filter(item => reportNature(item) === natureza);
+        return { Natureza: natureza, Lançamentos: group.length, "Valor integral (BRL)": sumMoney(group, i => i.amount),
+          "Minha parte (BRL)": group.length && group.every(i => reportShare(i) == null) ? null : sumMoney(group, analyticsExpenseAmount) };
+      }),
+      "Custo de vida atual": { "Dias com registros reais": stats.distinctDays, "Dias de registro que faltam": stats.remainingDays,
+        "Média diária (BRL)": stats.daily, "Média semanal (BRL)": stats.weekly, "Média mensal (BRL)": stats.monthly }
+    };
+  }
+
+  function reportCards(invoices, today) {
+    const credits = creditTotals();
+    const projected = [], recorded = [];
+    for (const i of invoices) {
+      const card = data.creditLimits.find(c => c.id === i.cardId);
+      const status = invoiceStatusLabel(i);
+      const row = { Cartão: card?.cardName || i.name, Banco: bankName(card?.bankId || i.bankId, i.account),
+        Competência: periodOf(i.dueDate), Vencimento: i.monthOnly ? null : i.dueDate, Situação: status, "Valor (BRL)": effectivePayment(i) };
+      const currentCycle = card && cardInvoiceDatesValid(card) ? cardInvoiceCycle(card, today) : null;
+      const futureCycle = periodOf(i.dueDate) > periodOf(currentCycle?.dueDate || today);
+      if (i.projected || (!i.paid && !i.historical && futureCycle)) projected.push(row);
+      else recorded.push(row);
+    }
+    return {
+      "Limites atuais": { "Total (BRL)": credits.total, "Utilizado (BRL)": credits.used, "Disponível (BRL)": credits.available },
+      "Cartões por prioridade": data.creditLimits.map(c => ({ Cartão: c.cardName || c.name, Banco: bankName(c.bankId, c.name),
+        "Limite (BRL)": reportMoney(c.total), "Utilizado (BRL)": reportMoney(c.used), "Disponível (BRL)": reportMoney(c.available) })),
+      "Totais de faturas no período": { "Registradas sem projeção (BRL)": sumMoney(recorded, r => r["Valor (BRL)"]),
+        "Futuras ou com projeção (BRL)": sumMoney(projected, r => r["Valor (BRL)"]), "Total (BRL)": sumMoney(invoices, effectivePayment) },
+      "Faturas fechadas e atuais": recorded, "Faturas futuras ou com parcelas previstas": projected
+    };
+  }
+
+  function reportDebts(payments, startMonth, endMonth) {
+    const totals = summarizePayments(payments);
+    return {
+      "Compromissos por vencimento": { "Previsto (BRL)": totals.planned, "Em aberto (BRL)": totals.open, "Pago (BRL)": totals.paid },
+      "Contas e faturas do período": payments.map(i => ({ Nome: i.name, Competência: periodOf(i.dueDate),
+        Vencimento: i.monthOnly ? null : i.dueDate, Situação: i.paid ? "Pago" : "Em aberto", "Valor (BRL)": effectivePayment(i) })),
+      "Saldo atual dos parcelamentos": { "Restante (BRL)": installmentTotal(), "Sob minha responsabilidade (BRL)": installmentPersonalTotal() },
+      "Parcelamentos com parcelas previstas no período": data.installments.filter(i => installmentEnd(i) >= startMonth && i.firstDueMonth <= endMonth)
+        .map(i => ({ Nome: i.name, Responsável: i.owner || null, "Primeiro mês restante": i.firstDueMonth,
+          "Último mês": installmentEnd(i), "Parcela (BRL)": reportMoney(i.monthlyAmount), "Parcelas restantes hoje": i.remainingCount })),
+      "Recorrências ativas hoje": data.recurringExpenses.filter(i => i.active !== false).map(i => ({
+        Nome: i.name, Início: i.startDate, Frequência: i.frequency === "annual" ? "Anual" : "Mensal",
+        "Dia de cobrança": i.chargeDay, Pagamento: data.creditLimits.find(c => c.id === i.cardId)?.cardName || i.account || null,
+        "Valor (BRL)": fromCents(i.amountCents ?? toCents(i.amount)) }))
+    };
+  }
+
+  function reportReceivables(inRange, all) {
+    const items = data.receivables.filter(i => i.dueDate ? inRange(i.dueDate) : all);
+    const totals = receiveTotals(items);
+    return { "Resumo por vencimento": { "Pendente (BRL)": totals.open, "Quitado (BRL)": fromCents(toCents(totals.all) - toCents(totals.open)),
+      "Total (BRL)": totals.all }, "Devedores": items.map(i => ({ Responsável: i.person, Descrição: i.description,
+        Vencimento: i.dueDate || null, Situação: i.paid ? "Quitado" : "Pendente", "Valor (BRL)": reportMoney(i.amount) })) };
+  }
+
+  function buildFinancialReport({ preset, start, end, sections, details }, today = localToday()) {
+    if (!sections.length && !details) throw new Error("Selecione ao menos uma seção ou as movimentações detalhadas.");
+    const [first, last] = reportInterval(preset, start, end, today);
+    const inRange = date => date >= first && date <= last;
+    const months = periodsAvailable().filter(p => p >= periodOf(first) && p <= periodOf(last)).map(period => {
+      const full = first <= period + "-01" && last >= addDateMonths(period + "-01", 0, 31);
+      const transactions = transactionsIn(period).filter(i => full || (!["month", "cycle"].includes(i.datePrecision) && inRange(i.date)));
+      return { period, full, transactions };
+    });
+    const items = months.flatMap(m => m.transactions);
+    const dueInRange = (m, i) => i.monthOnly ? m.full : inRange(i.dueDate);
+    const result = { metadados: { geradoEm: new Date().toISOString(), dataLocal: today, moeda: "BRL", período: reportPeriods[preset],
+      início: first, fim: last, critérios: "Saldos, limites, recorrências ativas e custo de vida refletem a posição atual. Fluxos seguem a competência ou o vencimento. Meses parciais incluem apenas registros com dia conhecido. Valores a receber sem vencimento entram em Todo o histórico. Parcelas e faturas também aparecem em compromissos e não devem ser somadas às despesas." }, seções: {} };
+    for (const key of sections) {
+      let section;
+      switch (key) {
+        case "balances": section = reportBalances(); break;
+        case "finances": section = reportFinances(months, items); break;
+        case "cards": section = reportCards(months.flatMap(m => commitmentsFor(m.period).invoices.filter(i => dueInRange(m, i))), today); break;
+        case "debts": section = reportDebts(months.flatMap(m => paymentsFor(m.period).filter(i => dueInRange(m, i))), periodOf(first), periodOf(last)); break;
+        case "receivables": section = reportReceivables(inRange, preset === "all"); break;
+        case "investments": section = {
+          "Posição dos investimentos hoje": { "Saldo consolidado (BRL)": investmentTotal() },
+          "Ativos cadastrados": data.investmentAccounts.map(asset => ({
+            Ativo: asset.name, Instituição: bankById(asset.institutionId)?.name || asset.institution || null,
+            "Saldo atual (BRL)": reportMoney(investmentValue(asset)),
+            "Taxa anual informada (%)": asset.returnRate == null || asset.returnRate === "" ? null : Number(asset.returnRate),
+            Liquidez: asset.liquidity || asset.liquidez || null
+          })),
+          "Movimentações por data": [...(data.investmentHistory || [])].filter(i => inRange(i.date)).sort((a,b) => a.date.localeCompare(b.date))
+          .map(i => ({ Data: i.date, Ativo: i.assetName, Tipo: i.type, Descrição: i.description, "Valor (BRL)": fromCents(i.amountCents) })) }; break;
+        default: continue;
+      }
+      result.seções[reportSections[key]] = section;
+    }
+    if (details) result.seções["Movimentações detalhadas"] = { "Lançamentos do período": items.map(i => ({
+      Competência: transactionPeriod(i), Data: ["month","cycle"].includes(i.datePrecision) ? null : i.date,
+      ...reportPurchaseFields(i), natureza: reportNature(i),
+      Tipo: i.type === "expense" ? "Despesa" : "Receita", Descrição: i.description, Categoria: categoryLabel(i.category),
+      Conta: i.account || null, Responsável: i.person || null, Divisão: ownershipLabel(i), "Valor integral (BRL)": reportMoney(i.amount),
+      "Minha parte (BRL)": reportShare(i), "Parte estimada": Boolean(isEstimatedShare(i) && analyticsExpenseAmount(i) > 0)
+    })) };
+    return result;
+  }
+
+  function renderReportControls() {
+    const today = localToday();
+    const options = Object.entries(reportPeriods).map(([id, label]) => `<option value="${id}">${label}</option>`).join("");
+    return `<section class="card settings-section report-card" id="financial-report" aria-labelledby="report-title">
+      <div class="card-header"><div><h3 class="card-title" id="report-title">Exportar relatório financeiro</h3><p class="card-subtitle">Escolha o período e os dados para baixar ou copiar.</p></div></div>
+      <div class="report-options"><label class="field">Período<select id="report-period">${options}</select></label>
+      <label class="field">Formato<select id="report-format"><option value="json">JSON · análise de dados</option><option value="md">Markdown · leitura e chat</option></select></label></div>
+      <div class="report-options hidden" id="report-dates"><label class="field">Data inicial<input id="report-start" type="date" value="${periodOf(today)}-01" required></label>
+      <label class="field">Data final<input id="report-end" type="date" value="${today}" required></label></div>
+      <fieldset><legend>Seções do relatório</legend><div class="report-selection"><button class="card-link" type="button" data-action="report-select-all">Marcar todas</button>
+      <button class="card-link" type="button" data-action="report-select-none">Desmarcar todas</button></div>
+      <div class="report-sections">${Object.entries(reportSections).map(([key, label]) => `<label><input type="checkbox" name="report-section" value="${key}" checked> ${label}</label>`).join("")}</div></fieldset>
+      <label class="report-details"><input id="report-details" type="checkbox"> Incluir movimentações detalhadas do período</label>
+      <div class="toolbar"><button type="button" class="button button-primary" data-action="report-download">Baixar arquivo</button>
+      <button type="button" class="button button-light" data-action="report-copy">Copiar para a área de transferência</button></div></section>`;
+  }
+
+  function markdownCell(value, key = "") {
+    if (value == null) return "—";
+    if (typeof value === "boolean") return value ? "Sim" : "Não";
+    if (typeof value === "number" && key.endsWith("(BRL)")) return money(value);
+    return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/[\\|`*_[\]~]/g, "\\$&").replace(/[\r\n]+/g, " ");
+  }
+
+  function reportMarkdown(report) {
+    const m = report.metadados;
+    const lines = ["# Relatório financeiro", "", `${m.período} · ${m.início} a ${m.fim}`, "",
+      `Gerado em ${m.geradoEm} · Valores em ${m.moeda}`, "", m.critérios, ""];
+    for (const [section, blocks] of Object.entries(report.seções)) {
+      lines.push(`## ${section}`, "");
+      for (const [title, block] of Object.entries(blocks)) {
+        lines.push(`### ${title}`, "");
+        if (Array.isArray(block)) {
+          if (!block.length) lines.push("Nenhum registro.", "");
+          else {
+            const keys = [...new Set(block.flatMap(row => Object.keys(row)))];
+            lines.push("| " + keys.join(" | ") + " |", "| " + keys.map(() => "---").join(" | ") + " |");
+            for (const row of block) lines.push("| " + keys.map(k => markdownCell(row[k], k)).join(" | ") + " |");
+            lines.push("");
+          }
+        } else {
+          lines.push("| Indicador | Valor |", "| --- | --- |");
+          for (const [k, v] of Object.entries(block)) lines.push(`| ${k} | ${markdownCell(v, k)} |`);
+          lines.push("");
+        }
+      }
+    }
+    return lines.join("\n");
+  }
+
+  async function copyReportText(payload) {
+    try {
+      await navigator.clipboard.writeText(payload);
+      return;
+    } catch {
+      const active = document.activeElement;
+      const field = document.createElement("textarea");
+      field.className = "report-clipboard";
+      field.value = payload;
+      document.body.appendChild(field);
+      try {
+        field.select();
+        if (!document.execCommand("copy")) throw new Error("A cópia foi bloqueada pelo navegador. Use Baixar arquivo.");
+      } finally {
+        field.remove();
+        active?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  async function exportFinancialReport(action) {
+    const root = $("#financial-report");
+    const preset = $("#report-period", root).value;
+    const format = $("#report-format", root).value;
+    try {
+      const report = buildFinancialReport({ preset, start: $("#report-start", root).value, end: $("#report-end", root).value,
+        sections: $$("input[name='report-section']:checked", root).map(i => i.value), details: $("#report-details", root).checked });
+      const payload = format === "json" ? JSON.stringify(report, null, 2) : reportMarkdown(report);
+      if (action === "report-download") {
+        downloadText(payload, `Relatorio-Financeiro-${report.metadados.dataLocal}.${format}`, format === "json" ? "application/json" : "text/markdown;charset=utf-8");
+        showToast("Relatório baixado");
+      } else {
+        await copyReportText(payload);
+        showToast("Relatório copiado");
+      }
+    } catch (error) {
+      showToast(error.message || "Não foi possível exportar o relatório.", true);
+    }
+  }
+
+  function renderSettings() {
+    const banks = data.banks.map((bank) => {
+      const accountCount = data.bankAccounts.filter((item) => item.bankId === bank.id).length;
+      const cardCount = data.creditLimits.filter((item) => item.bankId === bank.id).length;
+      const investmentCount = data.investmentAccounts.filter((item) => item.institutionId === bank.id).length;
+      return `<div class="bank-directory-row">${bankLogoMarkup(bank.name)}<div class="bank-directory-copy"><strong>${esc(bank.name)}</strong><small>${accountCount} conta(s) · ${cardCount} cartão(ões) · ${investmentCount} investimento(s)</small></div><div class="table-actions"><button class="small-action" data-action="edit-bank" data-id="${esc(bank.id)}" aria-label="Editar ${esc(bank.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-bank" data-id="${esc(bank.id)}" aria-label="Excluir ${esc(bank.name)}">${icon("trash")}</button></div></div>`;
+    }).join("");
+    return `<section class="page-intro"><div><h2>Configurações</h2><p>Personalize a aparência e cuide dos seus dados e instituições.</p></div></section>
+      <section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Aparência</h3><p class="card-subtitle">Escolha como o app será exibido neste navegador.</p></div></div>${themeSegments(data.theme, [["light","Claro"],["dark","Escuro"],["system","Sistema"]])}</section>
+      <section class="card settings-section app-activity-section"><div class="card-header"><div><h3 class="card-title">Atividade no app</h3><p class="card-subtitle">A ação mais recente aparece primeiro, com os dados adicionados, alterados ou excluídos.</p></div></div>${renderActivityLog()}</section>
+      <section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Bancos e instituições</h3><p class="card-subtitle">Cadastre cada instituição uma vez e escolha-a em contas, cartões e investimentos.</p></div><button class="button button-primary" data-action="add-bank">${icon("plus")} Novo banco</button></div><div class="bank-directory">${banks || `<div class="empty-inline">Nenhuma instituição cadastrada.</div>`}</div></section>
+      <section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Cópia e restauração</h3><p class="card-subtitle">Exporte seus registros para transferir entre navegadores ou recuperar uma cópia.</p></div></div><div class="toolbar settings-backup-actions"><button class="button button-light" data-action="export-backup">${icon("upload")} Baixar backup JSON</button><button class="button button-light" data-action="import-backup">${icon("receipt")} Restaurar backup</button></div><p class="soft-note">O arquivo preserva as coleções financeiras, as preferências, a ordem dos cartões, os ciclos ignorados e o histórico de atividade.</p></section>
+      ${renderReportControls()}
+      <section class="card settings-section danger-zone"><div class="card-header"><div><h3 class="card-title">Zona de Perigo</h3><p class="card-subtitle">A exclusão de todos os dados é permanente.</p></div></div><div class="danger-zone-content"><div class="danger-zone-copy"><strong>Apagar todos os dados deste app na nuvem e neste navegador</strong><span>Contas, cartões, faturas, recorrências e lançamentos serão removidos de todos os seus dispositivos.</span></div><button class="button button-danger" type="button" data-action="start-delete-confirmation">Apagar todos os dados</button></div></section>`;
+  }
+
+  function purchaseSimulationMarkup(period, spent, budgetTotal) {
+    const amount = view.purchaseAmount.trim() ? parseAmount(view.purchaseAmount) : NaN;
+    const installments = Number(view.purchaseInstallments || 1);
+    const valid = Number.isFinite(amount) && amount > 0 && Number.isInteger(installments) && installments > 0;
+    const monthly = valid ? fromCents(Math.round(toCents(amount) / installments)) : null;
+    const available = budgetTotal ? fromCents(toCents(budgetTotal) - toCents(spent)) : null;
+    const after = monthly != null && available != null ? fromCents(toCents(available) - toCents(monthly)) : null;
+    const ratio = monthly != null && summaryFor(period).income > 0 ? monthly / summaryFor(period).income * 100 : null;
+    return `<div class="purchase-result ${valid ? "has-result" : ""}">${valid ? `<div><span>Parcela estimada</span><strong>${money(monthly)}${installments > 1 ? ` × ${installments}` : " à vista"}</strong></div><div><span>Saldo dos limites definidos depois da compra</span><strong>${after == null ? "Defina um limite" : after >= 0 ? `Restariam ${money(after)}` : `Passaria ${money(Math.abs(after))} do limite`}</strong></div><div><span>Parcela sobre a renda registrada</span><strong>${ratio == null ? "Sem renda informada" : `${ratio.toFixed(1).replace(".", ",")}%`}</strong></div>` : `<p>Informe o valor e a quantidade de parcelas para ver uma estimativa. A simulação não cria um lançamento.</p>`}</div>`;
+  }
+
+  function renderPlanning() {
+    const period = view.planMonth;
+    const budgets = data.monthlyBudgets.filter((item) => item.period === period);
+    const budgetTotal = budgetTotalFor(period);
+    const spent = budgetSpend(period, budgets);
+    const remaining = fromCents(toCents(budgetTotal) - toCents(spent));
+    const budgetRows = budgets.map((item) => {
+      const category = categoryById(item.categoryId);
+      const used = categorySpendFor(period, item.categoryId);
+      const percent = Number(item.limit) ? Math.min(100, Math.max(0, (used / item.limit) * 100)) : 0;
+      return `<div class="budget-row"><div class="budget-row-info"><strong>${esc(category.name)}</strong><small>${money(used)} de ${money(item.limit)}</small></div><div class="progress-track"><div class="progress-fill ${percent > 90 ? "warm" : ""}" style="width:${percent}%"></div></div><div class="table-actions"><button class="small-action" data-action="edit-budget" data-id="${esc(item.id)}" aria-label="Editar limite de ${esc(category.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-budget" data-id="${esc(item.id)}" aria-label="Remover limite de ${esc(category.name)}">${icon("trash")}</button></div></div>`;
+    }).join("");
+    const goals = data.goals.map((goal) => {
+      const current = goal.kind === "emergency" ? emergencyCurrent() : Number(goal.current || 0);
+      const progress = Number(goal.target) > 0 ? Math.min(100, Math.max(0, current / Number(goal.target) * 100)) : 0;
+      const remainingToGoal = Math.max(0, Number(goal.target || 0) - current);
+      const monthsToGoal = Number(goal.monthlyContribution || 0) > 0 ? Math.ceil(remainingToGoal / Number(goal.monthlyContribution)) : null;
+      const estimatedMonth = monthsToGoal != null ? monthText(addMonths(periodOf(localToday()), monthsToGoal), true) : "Sem aporte mensal";
+      return `<article class="goal-card"><div class="goal-card-top"><span class="goal-mark">✦</span><div class="table-actions"><button class="small-action" data-action="edit-goal" data-id="${esc(goal.id)}" aria-label="Editar meta ${esc(goal.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-goal" data-id="${esc(goal.id)}" aria-label="Excluir meta ${esc(goal.name)}">${icon("trash")}</button></div></div><h3>${esc(goal.name)}${goal.kind === "emergency" ? '<span class="goal-tag">Reserva</span>' : ""}</h3><div class="goal-amounts"><strong>${money(current)}</strong><span>de ${money(goal.target)}</span></div><div class="progress-track goal-progress"><div class="progress-fill" style="width:${progress}%"></div><i style="left:50%"></i></div><div class="goal-foot"><span>${progress.toFixed(0)}% concluída · ${esc(estimatedMonth)}</span><span>${goal.dueDate ? `Prazo desejado: ${esc(dateText(goal.dueDate))}` : ""}</span></div>${goal.monthlyContribution ? `<p class="goal-contribution">Aporte desejado: ${money(goal.monthlyContribution)}/mês · estimativa sem rendimento</p>` : `<p class="goal-contribution">Defina um aporte mensal para estimar o prazo.</p>`}<button class="button button-light goal-save-button" data-action="contribute-goal" data-id="${esc(goal.id)}">${icon("plus")} Guardei</button></article>`;
+    }).join("");
+    const currentPeriod = periodOf(localToday());
+    const available = periodsAvailable();
+    const firstInstallment = available.find(month => installmentMonthlyTotal(month) > 0);
+    const firstPeriod = [period, currentPeriod, firstInstallment].filter(Boolean).sort()[0];
+    const forecastPeriods = periodRange(firstPeriod, [currentPeriod, period, available.at(-1)].sort().at(-1));
+    const forecastRows = forecastPeriods.map((month) => forecastFor(month)).map((item) => {
+      const budget = item.budget;
+      const statusLabel = item.status === "sem dados" ? "Sem dados" : item.status === "projeção" ? "Previsão" : item.status === "parcial" ? "Parcial" : "Registrado";
+      return `<tr><td><strong>${esc(monthText(item.period, true))}</strong></td><td class="amount-cell">${item.income == null ? "—" : money(item.income)}</td><td class="amount-cell">${item.hasData ? money(item.expenses) : "—"}</td><td class="amount-cell">${item.installments ? money(item.installments) : "—"}</td><td class="amount-cell">${budget ? money(budget) : "—"}</td><td>${item.income == null ? statusPill(statusLabel, "neutral") : money(item.income - item.expenses)}</td></tr>`;
+    }).join("");
+    const periodOptionsHtml = periodOptions(period);
+    return `<section class="page-intro"><div><h2>Metas, limites e previsões</h2><p>Planeje com os valores registrados e identifique meses sem informação suficiente.</p></div><div class="page-intro-actions"><button class="button button-light" data-action="add-budget">${icon("plus")} Limite mensal</button><button class="button button-primary" data-action="add-goal">${icon("plus")} Nova meta</button></div></section>
+      <div class="toolbar"><div class="toolbar-group"><span class="helper-copy">Mês de referência</span><div class="select-wrap"><select class="select-compact" id="plan-month" aria-label="Mês de planejamento">${periodOptionsHtml}</select></div></div></div>
+      <div class="grid planning-top"><section class="card budget-panel"><div class="card-header"><div><h3 class="card-title">Limite de ${esc(monthText(period, true))}</h3><p class="card-subtitle">Uso calculado a partir dos lançamentos classificados.</p></div><button class="card-link" data-action="add-budget">Adicionar categoria ${icon("plus")}</button></div><div class="budget-total"><strong>${budgetTotal ? money(budgetTotal) : "—"}</strong><span>${budgetTotal ? `usado ${money(spent)} · ${remaining >= 0 ? `restam ${money(remaining)}` : `acima em ${money(Math.abs(remaining))}`}` : "Defina um limite para acompanhar o mês."}</span></div>${budgetRows || `<div class="empty-inline">Nenhum limite configurado para este mês.</div>`}</section><section class="card"><div class="card-header"><div><h3 class="card-title">Metas e objetivos</h3><p class="card-subtitle">Acompanhe o progresso informado por você.</p></div><button class="card-link" data-action="add-goal">Nova meta ${icon("plus")}</button></div>${goals ? `<div class="goal-grid">${goals}</div>` : `<div class="empty-state compact-empty"><span class="empty-art">${icon("spark")}</span><h3>Escolha uma meta para acompanhar</h3><p>Registre o valor alvo, o que já guardou e, se quiser, uma data desejada.</p><button class="button button-light" data-action="add-goal">Criar meta</button></div>`}</section></div>
+      <section class="card table-card section-gap"><div class="table-heading"><div><h3>Previsão mês a mês</h3><p>Consulte os totais mensais registrados e as parcelas informadas para os próximos meses.</p></div></div><div class="table-wrap"><table class="forecast-table"><thead><tr><th>Mês</th><th>Receitas informadas</th><th>Despesas previstas</th><th>Parcelas conhecidas</th><th>Limite definido</th><th>Resultado estimado</th></tr></thead><tbody>${forecastRows}</tbody></table></div><div class="note-inline">${icon("info")}<span>Traços indicam dados não informados. Parcelas conhecidas incluem as de terceiros. Sem resumo importado, a previsão acrescenta apenas suas parcelas ainda não lançadas.</span></div></section>
+      <section class="card section-gap purchase-card"><div class="card-header"><div><h3 class="card-title">Antes de comprar</h3><p class="card-subtitle">Veja o impacto de uma compra nas parcelas mensais.</p></div></div><div class="purchase-fields"><label class="field"><span>Valor total</span><input id="purchase-amount" type="text" inputmode="decimal" value="${esc(view.purchaseAmount)}" placeholder="0,00"></label><label class="field"><span>Parcelas</span><select id="purchase-installments">${[1, 2, 3, 6, 10, 12, 18, 24].map((number) => `<option value="${number}" ${Number(view.purchaseInstallments) === number ? "selected" : ""}>${number === 1 ? "À vista" : `${number}x`}</option>`).join("")}</select></label></div><div id="purchase-result">${purchaseSimulationMarkup(period, spent, budgetTotal)}</div><p class="soft-note">Conta simples, sem juros e baseada apenas nos limites por categoria configurados. O app não registra a compra nem confirma aprovação de crédito.</p></section>`;
+  }
+
+  function render() {
+    monthlyProjections.clear();
+    applyTheme();
+    const [eyebrow, title] = pageInfo[view.page] || pageInfo.overview;
+    $("#page-eyebrow").textContent = eyebrow;
+    $("#page-title").textContent = title;
+    $$(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.page === view.page));
+    const count = paymentTotals(view.commitmentMonth).count;
+    $("#nav-payment-count").textContent = count ? String(count) : "";
+    $("#nav-payment-count").classList.toggle("hidden", !count);
+    const main = $("#main-content");
+    if (view.page === "expenses") main.innerHTML = renderExpenses();
+    else if (view.page === "investments") main.innerHTML = renderInvestments();
+    else if (view.page === "planning") main.innerHTML = renderPlanning();
+    else if (view.page === "commitments") main.innerHTML = renderCommitments();
+    else if (view.page === "balances") main.innerHTML = renderBalances();
+    else if (view.page === "settings") main.innerHTML = renderSettings();
+    else {
+      main.innerHTML = renderOverview();
+      const chart = $(".card-forecast-chart", main);
+      const selected = chart?.querySelector(".forecast-column.selected");
+      if (selected) {
+        const offset = selected.getBoundingClientRect().left - chart.getBoundingClientRect().left;
+        chart.scrollLeft = Math.max(0, offset - (chart.clientWidth - selected.clientWidth) / 2);
+      }
+    }
+  }
+
+  async function applyRemoteSnapshot(remote, showToastOnUpdate = false) {
+    if (disposed || !remote) return;
+    remoteDocExists = true;
+    const remoteStamp = cloudBridge.extractRemoteTimestampMs(remote);
+    const remoteResetAt = Number(remote.resetAt || 0);
+    const resolution = cloudBridge.resolveSyncConflict({
+      localExists: true,
+      localHasData: hasFinancialData(data),
+      localUpdatedAt: lastStorageTimestamp,
+      remoteExists: true,
+      remoteHasData: cloudBridge.hasFinancialDataContent(remote),
+      remoteClientUpdatedAt: remoteStamp,
+      remoteResetAt
+    });
+    if (resolution.action !== "apply-remote") return;
+    const remoteData = cloudBridge.extractFinanceDataFromRemote(remote);
+    const restored = mergeSavedData(remoteData);
+    if (remoteResetAt > localResetTimestamp) localResetTimestamp = remoteResetAt;
+    lastStorageTimestamp = Math.max(lastStorageTimestamp, remoteStamp);
+    data = restored;
+    await writeLocalCacheOnly(data, lastStorageTimestamp);
+    if (disposed) return;
+    applyTheme();
+    if (!hasFinancialData(data)) {
+      render();
+      if (!$("#modal-root .onboarding-modal")) openOnboardingModal();
+      setSyncLabel("synced", "Sincronizado na nuvem");
+      return;
+    }
+    if ($("#modal-root .onboarding-modal")) closeModal();
+    render();
+    setSyncLabel("synced", "Sincronizado na nuvem");
+    if (showToastOnUpdate) showToast("Dados atualizados da nuvem");
+  }
+
+  async function initializeApp() {
+    setSyncLabel("syncing", "Sincronizando…");
+    let localCache = { restored: clone(seed), hasLocal: false, stamp: 0 };
+    try {
+      localCache = await loadLocalCache();
+    } catch (error) {
+      localCache = { restored: clone(seed), hasLocal: false, stamp: 0 };
+    }
+    if (disposed) return;
+    data = localCache.restored;
+    lastStorageTimestamp = Math.max(lastStorageTimestamp, localCache.stamp || 0);
+    appReady = true;
+
+    // Render fast from local cache while checking Firestore.
+    if (localCache.hasLocal && hasFinancialData(data)) {
+      render();
+    }
+
+    let remote = null;
+    let remoteAvailable = true;
+    try {
+      remote = await cloudBridge.fetchRemote();
+      remoteDocExists = Boolean(remote);
+    } catch (error) {
+      remoteAvailable = false;
+      console.error("Initial Firestore fetch failed:", error);
+    }
+    if (disposed) return;
+
+    if (remoteAvailable) {
+      const remoteStamp = remote ? cloudBridge.extractRemoteTimestampMs(remote) : 0;
+      const remoteResetAt = Number(remote?.resetAt || 0);
+      const resolution = cloudBridge.resolveSyncConflict({
+        localExists: localCache.hasLocal,
+        localHasData: hasFinancialData(data),
+        localUpdatedAt: localCache.stamp || 0,
+        remoteExists: Boolean(remote),
+        remoteHasData: remote ? cloudBridge.hasFinancialDataContent(remote) : false,
+        remoteClientUpdatedAt: remoteStamp,
+        remoteResetAt
+      });
+
+      if (resolution.action === "apply-remote" && remote) {
+        const remoteData = cloudBridge.extractFinanceDataFromRemote(remote);
+        data = mergeSavedData(remoteData);
+        if (remoteResetAt > localResetTimestamp) localResetTimestamp = remoteResetAt;
+        lastStorageTimestamp = Math.max(lastStorageTimestamp, remoteStamp);
+        await writeLocalCacheOnly(data, lastStorageTimestamp);
+        setSyncLabel("synced", "Sincronizado na nuvem");
+      } else if (resolution.action === "push-local") {
+        await persist("", null, { resetAt: localResetTimestamp });
+      } else if (resolution.action === "onboarding") {
+        setSyncLabel("synced", "Conectado à nuvem");
+      } else {
+        setSyncLabel("synced", "Sincronizado na nuvem");
+      }
+    } else {
+      setSyncLabel("offline", localCache.hasLocal ? "Modo offline (cache)" : "Sem conexão com nuvem");
+    }
+
+    if (disposed) return;
+
+    // Subscribe to real-time updates across devices (mobile, home PC, work PC).
+    unsubscribeRemote = cloudBridge.subscribeRemote(
+      (snapData, hasPendingWrites) => {
+        if (disposed || hasPendingWrites) return;
+        if (snapData) {
+          void applyRemoteSnapshot(snapData, true);
+        }
+      },
+      (error) => {
+        console.error("Realtime listener error:", error);
+        setSyncLabel("offline", "Conexão instável");
+      }
+    );
+
+    if (!hasFinancialData()) {
+      render();
+      openOnboardingModal();
+      return;
+    }
+    const generatedRecurringCount = generateDueRecurringExpenses();
+    if (generatedRecurringCount) {
+      await persist(`${generatedRecurringCount} cobrança(s) recorrente(s) lançada(s) automaticamente`, { action: "Geradas automaticamente", entity: "Despesas recorrentes", name: `${generatedRecurringCount} cobrança(s)`, detail: `Competência ${periodOf(localToday())}` });
+    } else {
+      render();
+    }
+  }
+
+  function changePage(page, tab) {
+    if (!page || !pageInfo[page]) return;
+    const previousPage = view.page;
+    view.page = page;
+    if (page === "expenses" && previousPage === "overview") { view.expenseMonth = view.month; view.selectedTransactions = []; }
+    if (page === "commitments" && previousPage === "overview") {
+      view.invoiceHistoryMonth = view.month;
+      view.commitmentMonth = addMonths(view.month, 1);
+      if (tab === "installments") view.planMonth = view.month;
+    }
+    if (page === "commitments" && tab) view.commitmentTab = tab;
+    $("#sidebar").classList.remove("open");
+    render();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function modalFrame(title, description, formContent, formType, recordId = "") {
+    const root = $("#modal-root");
+    root.innerHTML = `<div class="modal-backdrop" data-modal-backdrop><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><h2 id="modal-title">${esc(title)}</h2><p>${esc(description)}</p></div><button class="modal-close" data-action="close-modal" aria-label="Fechar">${icon("close")}</button></div><form class="modal-form" data-form="${esc(formType)}" data-id="${esc(recordId)}"><div class="form-grid">${formContent}</div><div class="modal-actions"><button type="button" class="button button-light" data-action="close-modal">Cancelar</button><button type="submit" class="button button-primary">Salvar</button></div></form></section></div>`;
+    const focus = $("input, select, textarea", root);
+    if (focus) setTimeout(() => focus.focus(), 20);
+  }
+
+  function closeModal() {
+    $("#modal-root").innerHTML = "";
+  }
+
+  function hasFinancialData(source = data) {
+    const collections = ["monthlySummary", "transactions", "investmentHistory", "monthlyBudgets", "goals", "investmentAccounts", "bankAccounts", "payments", "receivables", "recurringExpenses", "installments", "creditLimits"];
+    if (collections.some((key) => Array.isArray(source[key]) && source[key].length)) return true;
+    if ((source.balances || []).some((item) => Number(item.amount || 0) !== 0)) return true;
+    return source.overdraft?.limit != null || source.overdraft?.used != null;
+  }
+
+  function openOnboardingModal() {
+    onboardingStep = 1;
+    onboardingValues = { theme: ["light", "dark", "system"].includes(data.theme) ? data.theme : "system" };
+    renderOnboardingStep();
+  }
+
+  function saveOnboardingFields(form) {
+    if (!form) return;
+    new FormData(form).forEach((value, key) => { onboardingValues[key] = String(value); });
+  }
+
+  function themeSegments(selected, options) {
+    const icons = { light: "sun", dark: "moon", system: "desktop" };
+    return `<div class="theme-options" role="group" aria-label="Tema da aplicação">${options.map(([value, label]) => `<button type="button" class="button theme-option ${selected === value ? "is-selected" : ""}" data-action="set-theme" data-theme-choice="${value}" aria-pressed="${selected === value}">${icon(icons[value])}<span>${label}</span></button>`).join("")}</div>`;
+  }
+
+  function updateThemeButtons(scope, selected) {
+    $$("[data-theme-choice]", scope).forEach((button) => {
+      const active = button.dataset.themeChoice === selected;
+      button.classList.toggle("is-selected", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+  }
+
+  function onboardingChoice(name, selected) {
+    return `<div class="onboarding-choice" role="group" aria-label="${esc(name === "extraBalances" ? "Adicionar outros saldos" : "Cadastrar cartões")}"><button type="button" class="${selected === "no" ? "is-selected" : ""}" data-action="onboarding-choice" data-choice-name="${name}" data-choice-value="no" aria-pressed="${selected === "no"}">Não</button><button type="button" class="${selected === "yes" ? "is-selected" : ""}" data-action="onboarding-choice" data-choice-name="${name}" data-choice-value="yes" aria-pressed="${selected === "yes"}">Sim</button></div>`;
+  }
+
+  function onboardingRepeatCard(title, index, body, removeAction, canRemove = index > 0) {
+    return `<div class="onboarding-repeat-item"><div class="onboarding-repeat-heading"><strong>${esc(title)}</strong>${canRemove ? `<button type="button" class="onboarding-remove" data-action="${removeAction}" data-index="${index}" aria-label="Remover ${esc(title)}">Remover</button>` : ""}</div><div class="onboarding-repeat-fields">${body}</div></div>`;
+  }
+
+  function renderOnboardingStep() {
+    const root = $("#modal-root");
+    if (!$("[data-onboarding-content]", root)) root.innerHTML = `<div class="modal-backdrop"><section class="modal onboarding-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><h2 id="modal-title">Bem-vindo ao Finanças</h2><p>Vamos preparar seu espaço financeiro em alguns passos simples.</p></div></div><div data-onboarding-content></div></section></div>`;
+    const contentRoot = $("[data-onboarding-content]", root);
+    if (onboardingStep === 1) {
+      contentRoot.innerHTML = `<div class="modal-form"><div class="onboarding-step"><span>Passo 1 de 3</span><h3>Boas-vindas. Vamos deixar tudo pronto para você.</h3><p>Escolha como prefere ver o app. Você poderá alterar o tema depois nas Configurações.</p>${themeSegments(onboardingValues.theme, [["light","Modo Claro"],["dark","Modo Escuro"],["system","Seguir o Sistema"]])}</div><div class="onboarding-backup-box"><strong>Já usava o Finanças antes?</strong><span>Importe seu backup JSON local agora para enviar todo o seu histórico para a nuvem.</span><button type="button" class="button button-light" data-action="import-backup">${icon("upload")} Restaurar backup JSON local</button></div><div class="modal-actions"><span></span><button type="button" class="button button-primary" data-action="onboarding-next">Continuar</button></div></div>`;
+      return;
+    }
+    if (onboardingStep === 2) {
+      const banks = bankSelectOptions();
+      const optionalBanks = [{ value: "", label: "Escolha um banco" }, ...banks];
+      const wantsExtras = onboardingValues.extraBalances === "yes";
+      const extraAccountCount = Math.max(1, Number(onboardingValues.extraAccountCount || 1));
+      const extraAccounts = wantsExtras ? Array.from({ length: extraAccountCount }, (_, index) => onboardingRepeatCard(`Conta adicional ${index + 1}`, index,
+        `${selectField("Banco", `extraAccountBank${index}`, optionalBanks, onboardingValues[`extraAccountBank${index}`] || "", true)}${field("Nome da conta", `extraAccountName${index}`, onboardingValues[`extraAccountName${index}`] || "", { full: true, placeholder: "Ex.: Poupança" })}${field("Saldo inicial", `extraAccountAmount${index}`, onboardingValues[`extraAccountAmount${index}`] || "", { placeholder: "0,00" })}`,
+        "onboarding-remove-account", extraAccountCount > 1)).join("") : "";
+      const extraFields = wantsExtras ? `<div class="field full onboarding-repeat-list">${extraAccounts}<button type="button" class="button button-light onboarding-add" data-action="onboarding-add-account">${icon("plus")} Adicionar outra conta</button></div>${field("Dinheiro em carteira", "walletAmount", onboardingValues.walletAmount || "", { placeholder: "0,00" })}${field("Nome do investimento", "investmentName", onboardingValues.investmentName || "", { placeholder: "Ex.: CDB, Reserva" })}${field("Valor atual do investimento", "investmentAmount", onboardingValues.investmentAmount || "", { placeholder: "0,00" })}` : "";
+      const form = `<div class="form-grid"><p class="onboarding-step-note full">Passo 2 de 3 · cadastre sua conta bancária principal.</p><div class="field full"><strong>Conta bancária principal</strong></div>${selectField("Banco", "primaryBankId", banks, onboardingValues.primaryBankId || data.banks[0]?.id || "", true, "required")}${field("Nome da conta", "primaryAccountName", onboardingValues.primaryAccountName || "", { required: true, placeholder: "Ex.: Conta corrente" })}${field("Saldo inicial", "primaryAccountAmount", onboardingValues.primaryAccountAmount || "0,00", { required: true, placeholder: "0,00" })}<div class="onboarding-extra-question"><div><strong>Deseja adicionar outros saldos (outras contas, carteira ou investimentos)?</strong></div>${onboardingChoice("extraBalances", onboardingValues.extraBalances || "no")}</div>${extraFields}</div><div class="modal-actions"><button type="button" class="button button-light" data-action="onboarding-back">Voltar</button><button type="submit" class="button button-primary">Continuar</button></div>`;
+      contentRoot.innerHTML = `<form class="modal-form" data-form="onboarding-step-2">${form}</form>`;
+      return;
+    }
+    const cardBanks = [{ value: "", label: "Escolha um banco" }, ...bankSelectOptions()];
+    const wantsCards = onboardingValues.wantsCards === "yes";
+    const cardCount = Math.max(1, Number(onboardingValues.cardCount || 1));
+    const cards = wantsCards ? Array.from({ length: cardCount }, (_, index) => onboardingRepeatCard(`Cartão ${index + 1}`, index,
+      `${selectField("Banco", `cardBankId${index}`, cardBanks, onboardingValues[`cardBankId${index}`] || "", true, "required")}${field("Nome do cartão", `cardName${index}`, onboardingValues[`cardName${index}`] || "", { full: true, placeholder: "Ex.: Gold, Platinum", required: true })}${field("Limite total", `cardTotal${index}`, onboardingValues[`cardTotal${index}`] || "", { placeholder: "0,00", required: true })}${field("Limite utilizado", `cardUsed${index}`, onboardingValues[`cardUsed${index}`] || "", { placeholder: "0,00", required: true })}${field("Próximo fechamento", `cardClosingDate${index}`, onboardingValues[`cardClosingDate${index}`] || "", { type: "date", required: true })}${field("Próximo vencimento", `cardDueDate${index}`, onboardingValues[`cardDueDate${index}`] || "", { type: "date", required: true })}`,
+      "onboarding-remove-card", cardCount > 1)).join("") : "";
+    const cardFields = wantsCards ? `<div class="field full onboarding-repeat-list">${cards}<button type="button" class="button button-light onboarding-add" data-action="onboarding-add-card">${icon("plus")} Adicionar outro cartão</button></div>` : "";
+    const form = `<div class="form-grid"><p class="onboarding-step-note full">Passo 3 de 3 · defina os cartões que deseja acompanhar agora.</p><div class="onboarding-extra-question"><div><strong>Deseja cadastrar algum cartão de crédito agora?</strong><span>Você também pode gerenciá-los depois.</span></div>${onboardingChoice("wantsCards", onboardingValues.wantsCards || "no")}</div>${cardFields}</div><div class="modal-actions"><button type="button" class="button button-light" data-action="onboarding-back">Voltar</button><button type="submit" class="button button-primary">Concluir</button></div>`;
+    contentRoot.innerHTML = `<form class="modal-form" data-form="onboarding-step-3">${form}</form>`;
+  }
+
+  function resetViewToCurrentMonth() {
+    const current = periodOf(localToday());
+    view = { ...view, page: "overview", month: current, expenseMonth: current, expenseSearch: "", expenseGroup: "todos", expenseCategory: "todas", expenseBank: "todos", expenseKind: "todos", selectedTransactions: [], bulkCategory: "", commitmentTab: "payments", commitmentMonth: addMonths(current, 1), invoiceHistoryMonth: current, receivableFilter: "pending", planMonth: addMonths(current, 1), cardFilter: "todos", showCardTable: false, purchaseAmount: "", purchaseInstallments: "1" };
+  }
+
+  function recordInitialSetup() {
+    if (hasFinancialData()) return showToast("A configuração inicial exige um estado financeiro vazio. Limpe os dados atuais primeiro.", true);
+    const primaryBank = bankById(onboardingValues.primaryBankId);
+    const primaryName = String(onboardingValues.primaryAccountName || "").trim();
+    const primaryAmount = parseAmount(onboardingValues.primaryAccountAmount || "0");
+    const addExtras = onboardingValues.extraBalances === "yes";
+    const extraAccounts = [];
+    if (addExtras) {
+      const count = Math.max(1, Number(onboardingValues.extraAccountCount || 1));
+      for (let index = 0; index < count; index += 1) {
+        const bankId = onboardingValues[`extraAccountBank${index}`] || "";
+        const name = String(onboardingValues[`extraAccountName${index}`] || "").trim();
+        const amountText = String(onboardingValues[`extraAccountAmount${index}`] || "").trim();
+        const hasEntry = Boolean(bankId || name || amountText);
+        if (!hasEntry) continue;
+        const amount = amountText ? parseAmount(amountText) : NaN;
+        if (!bankById(bankId) || !name || !Number.isFinite(amount) || amount < 0) return showToast(`Confira banco, nome e saldo da conta adicional ${index + 1}.`, true);
+        extraAccounts.push({ id: id("account"), bankId, name, type: "checking", amount, isPrimary: false });
+      }
+    }
+    const walletAmount = addExtras ? parseAmount(onboardingValues.walletAmount || "0") : 0;
+    const investmentName = addExtras ? String(onboardingValues.investmentName || "").trim() : "";
+    const investmentAmountText = addExtras ? String(onboardingValues.investmentAmount || "").trim() : "";
+    const investmentAmount = investmentAmountText ? parseAmount(investmentAmountText) : 0;
+    const cardRecords = [];
+    if (onboardingValues.wantsCards === "yes") {
+      const count = Math.max(1, Number(onboardingValues.cardCount || 1));
+      for (let index = 0; index < count; index += 1) {
+        const bankId = onboardingValues[`cardBankId${index}`] || "";
+        const cardName = String(onboardingValues[`cardName${index}`] || "").trim();
+        const totalText = String(onboardingValues[`cardTotal${index}`] || "").trim();
+        const usedText = String(onboardingValues[`cardUsed${index}`] || "").trim();
+        const closingDate = onboardingValues[`cardClosingDate${index}`] || "";
+        const dueDate = onboardingValues[`cardDueDate${index}`] || "";
+        const bank = bankById(bankId);
+        const total = totalText ? parseAmount(totalText) : NaN;
+        const used = usedText ? parseAmount(usedText) : 0;
+        if (!bank || !cardName || !Number.isFinite(total) || !Number.isFinite(used) || total < 0 || used < 0 || used > total) return showToast(`Confira o banco, nome e limites do cartão ${index + 1}.`, true);
+        if (!validISODate(closingDate) || !validISODate(dueDate) || !cardInvoiceDatesValid({ closingDate, dueDate })) return showToast(`Confira as datas do cartão ${index + 1}: vencimento após o fechamento, no mesmo ciclo ou no seguinte.`, true);
+        if (cardRecords.some((card) => card.bankId === bank.id && card.cardName.toLocaleLowerCase("pt-BR") === cardName.toLocaleLowerCase("pt-BR"))) return showToast(`O cartão ${cardName} está repetido para o mesmo banco.`, true);
+        cardRecords.push({ id: id("card"), bankId: bank.id, name: bank.name, cardName, total, used, manualUsedBase: used, available: fromCents(toCents(total) - toCents(used)), closingDate, dueDate });
+      }
+    }
+    if (!primaryBank || !primaryName || !Number.isFinite(primaryAmount) || primaryAmount < 0) return showToast("Informe o banco, o nome e um saldo válido para a conta principal.", true);
+    if (!Number.isFinite(walletAmount) || walletAmount < 0) return showToast("Confira o saldo em carteira.", true);
+    if (Boolean(investmentName) !== Boolean(investmentAmountText) || !Number.isFinite(investmentAmount) || investmentAmount < 0) return showToast("Informe o nome e o valor do investimento, ou deixe ambos em branco.", true);
+    if (addExtras && investmentName && (!Number.isFinite(investmentAmount) || investmentAmount < 0)) return showToast("Confira o valor do investimento.", true);
+    if (onboardingValues.wantsCards === "yes" && !cardRecords.length) return showToast("Cadastre pelo menos um cartão ou selecione Não.", true);
+
+    const accountId = id("account");
+    data.theme = ["light", "dark", "system"].includes(onboardingValues.theme) ? onboardingValues.theme : "system";
+    data.bankAccounts = [{ id: accountId, bankId: primaryBank.id, name: primaryName, type: "checking", amount: primaryAmount, isPrimary: true }, ...extraAccounts];
+    data.primaryBankAccountId = accountId;
+    data.balances = addExtras ? [{ id: "wallet", name: "Carteira física", amount: walletAmount }] : [];
+    data.investmentAccounts = addExtras && investmentName ? [{ id: id("investment"), name: investmentName, type: "Investimento", institution: "", institutionId: "", currentValue: investmentAmount, linkedBalanceId: "", returnRate: null, note: "" }] : [];
+    if (data.investmentAccounts.length) logInvestment(data.investmentAccounts[0], "Saldo inicial", toCents(investmentAmount), localToday(), "Configuração inicial");
+    data.creditLimits = cardRecords;
+    closeModal();
+    resetViewToCurrentMonth();
+    persist("Configuração inicial concluída", { action: "Configurado", entity: "Dados iniciais", name: `${primaryBank.name} · ${primaryName}`, detail: `Saldo ${money(primaryAmount)} · ${extraAccounts.length} conta(s) adicional(is) · ${cardRecords.length} cartão(ões)` });
+  }
+
+  function openDeleteWordModal() {
+    $("#modal-root").innerHTML = `<div class="modal-backdrop"><section class="modal danger-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="danger-word-title"><div class="modal-head"><div><h2 id="danger-word-title">Confirme a exclusão</h2><p>Digite a palavra abaixo exatamente como aparece para continuar.</p></div><button class="modal-close" data-action="close-modal" aria-label="Fechar">${icon("close")}</button></div><div class="modal-form"><label class="danger-word-label" for="danger-delete-word">Digite APAGAR</label><input class="danger-word-input" id="danger-delete-word" type="text" autocomplete="off" spellcheck="false" aria-label="Digite APAGAR"><div class="modal-actions"><button class="button button-light" data-action="close-modal">Cancelar</button><button class="button button-danger" type="button" data-action="continue-delete-confirmation" disabled>Continuar</button></div></div></section></div>`;
+  }
+
+  function openDeleteConfirmationModal() {
+    $("#modal-root").innerHTML = `<div class="modal-backdrop"><section class="modal danger-confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="danger-confirm-title"><div class="modal-head"><div><h2 id="danger-confirm-title">Apagar todos os dados?</h2><p>Esta ação é permanente e não pode ser desfeita.</p></div><button class="modal-close" data-action="close-modal" aria-label="Fechar">${icon("close")}</button></div><div class="modal-form"><p>Contas, cartões, faturas, recorrências, lançamentos, saldos e histórico serão apagados irreversivelmente. Baixe um backup JSON antes, se quiser guardar uma cópia.</p><div class="modal-actions"><button class="button button-light" data-action="close-modal">Cancelar</button><button class="button button-danger" data-action="confirm-delete-all">Sim, apagar tudo</button></div></div></section></div>`;
+  }
+
+  async function deleteStoredDatabaseKey() {
+    if (!window.indexedDB) return;
+    const db = await openLocalDatabase();
+    await new Promise((resolve, reject) => {
+      const transaction = db.transaction(DATABASE_STORE, "readwrite");
+      transaction.objectStore(DATABASE_STORE).delete(DATABASE_KEY);
+      transaction.oncomplete = () => { db.close(); resolve(); };
+      transaction.onerror = () => { const error = transaction.error; db.close(); reject(error || new Error("Não consegui apagar o banco local.")); };
+      transaction.onabort = () => { db.close(); reject(transaction.error || new Error("Exclusão cancelada")); };
+    });
+  }
+
+  async function resetFinancialData() {
+    try {
+      await saveQueue;
+      await deleteStoredDatabaseKey().catch(() => {});
+      localStorage.removeItem(STORAGE_KEY);
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith(CATEGORY_MIGRATION_BACKUP_KEY + "-")) localStorage.removeItem(key);
+      }
+    } catch (error) {
+      showToast(error.message || "Não consegui apagar todos os dados armazenados.", true);
+      return;
+    }
+    data = clone(seed);
+    data.theme = "system";
+    data.interfaceSize = "enlarged";
+    storageMode = "indexeddb";
+    const resetStamp = nextStorageTimestamp();
+    localResetTimestamp = resetStamp;
+    resetViewToCurrentMonth();
+    applyTheme();
+    await writeLocalCacheOnly(data, resetStamp);
+    setSyncLabel("syncing", "Apagando na nuvem…");
+    try {
+      await cloudBridge.saveRemote(clone(data), resetStamp, { isCreate: !remoteDocExists, resetAt: resetStamp });
+      remoteDocExists = true;
+      setSyncLabel("synced", "Dados apagados na nuvem");
+      showToast("Todos os dados foram apagados na nuvem e neste dispositivo.");
+    } catch (cloudError) {
+      console.error("Failed to reset Firestore document:", cloudError);
+      setSyncLabel("error", "Erro ao apagar na nuvem");
+      showToast("Os dados locais foram apagados, mas não foi possível atualizar a nuvem agora.", true);
+    }
+    render();
+    openOnboardingModal();
+  }
+
+  function field(label, name, value = "", options = {}) {
+    const { type = "text", required = false, placeholder = "", hint = "", full = false, min, step, extra = "" } = options;
+    const zeroMoney = type === "text" && /^0[,.]00$/.test(String(value));
+    const requiredAttr = required && !zeroMoney ? "required" : "";
+    const bounds = `${min != null ? `min="${min}"` : ""} ${step != null ? `step="${step}"` : ""}`;
+    const valueAttr = value == null || zeroMoney ? "" : `value="${esc(value)}"`;
+    return `<div class="field ${full ? "full" : ""}"><label for="field-${esc(name)}">${esc(label)}</label><input id="field-${esc(name)}" name="${esc(name)}" type="${esc(type)}" ${valueAttr} placeholder="${esc(zeroMoney ? "0,00" : placeholder)}" ${zeroMoney ? 'data-default-zero="true"' : ""} ${requiredAttr} ${bounds} ${extra}>${hint ? `<span class="hint">${esc(hint)}</span>` : ""}</div>`;
+  }
+
+  function selectField(label, name, options, selected, full = false, extra = "") {
+    const optionsHtml = options.map((option) => `<option value="${esc(option.value)}" ${option.value === selected ? "selected" : ""}>${esc(option.label)}</option>`).join("");
+    return `<div class="field ${full ? "full" : ""}"><label for="field-${esc(name)}">${esc(label)}</label><select id="field-${esc(name)}" name="${esc(name)}" ${extra}>${optionsHtml}</select></div>`;
+  }
+
+  function knownPeopleMarkup() {
+    const names = [...new Set([
+      "Eu",
+      ...(data.people || []),
+      ...data.receivables.map((item) => item.person),
+      ...data.transactions.map((item) => item.person),
+      ...data.installments.map((item) => item.owner)
+    ].map((name) => String(name || "").trim()).filter(Boolean))];
+    return `<datalist id="known-people">${names.map((name) => `<option value="${esc(name)}"></option>`).join("")}</datalist>`;
+  }
+
+  function natureSelect(selected) {
+    return selectField("Natureza do gasto", "natureza", [
+      { value: "", label: "Automático (pela categoria)" },
+      { value: "Essencial", label: "Essencial" },
+      { value: "Estilo de vida", label: "Estilo de vida" }
+    ], selected || "");
+  }
+
+  function openTransactionModal(record = null, initialType = "expense") {
+    const primary = data.bankAccounts.find((account) => account.id === data.primaryBankAccountId);
+    const item = record || { type: initialType, date: localToday(), description: "", amount: "", account: primary ? bankName(primary.bankId) : "Sem conta", bankId: primary?.bankId || "", bankAccountId: primary?.id || "", transactionKind: "unknown", allocation: "me", category: "uncategorized", personalAmount: "", status: initialType === "income" ? "received" : "bill", person: "", note: "" };
+    const itemAllocation = normalizedAllocation(item);
+    const itemCategory = item.category || (["essential", "lifestyle"].includes(item.allocation) ? item.allocation : "uncategorized");
+    const typeOptions = [{ value: "expense", label: "Despesa" }, { value: "income", label: "Receita" }];
+    const incomeOptions = [{ value: "salary", label: "Salário" }, { value: "other", label: "Outra receita" }];
+    const kindOptions = [{ value: "unknown", label: "Não informado" }, { value: "credit", label: "Crédito" }, { value: "transfer", label: "Transferência" }, { value: "pix", label: "Pix" }, { value: "debit", label: "Débito" }, { value: "fee", label: "Tarifa" }, { value: "other", label: "Outro" }];
+    const allocationOptions = [
+      { value: "me", label: "Só minha parte" }, { value: "shared", label: "Dividido" },
+      { value: "other", label: "De terceiros" }, { value: "unknown", label: "A classificar" }
+    ];
+    const statusOptions = item.type === "income" ? [{ value: "received", label: "Recebido" }, { value: "due", label: "A receber" }] : [{ value: "bill", label: "Na fatura" }, { value: "due", label: "A pagar" }, { value: "paid", label: "Pago" }];
+    const source = accountOrCardOptions(item);
+    const labeledSources = source.options.map((option) => option.value.startsWith("card:")
+      ? { ...option, label: `Cartão de crédito · ${option.label}` }
+      : option);
+    const form = `${selectField("Movimentação", "type", typeOptions, item.type)}${field("Data", "date", item.date || localToday(), { type: "date", required: true })}
+      ${field("Descrição", "description", item.description, { required: true, full: true, placeholder: "Ex.: mercado, salário, internet" })}
+      ${field("Valor total", "amount", item.amount === "" ? "" : Number(item.amount).toFixed(2), { required: true, placeholder: "0,00", hint: "Use vírgula ou ponto para centavos." })}
+      ${selectField("Conta ou cartão", "source", labeledSources, source.selected || source.options[0]?.value)}
+      <div class="field full card-source-hint"><span class="hint">Selecione o cartão de crédito ou marque “Crédito” se houver só um cartão cadastrado nesse banco. O limite e a fatura são atualizados no mesmo registro; despesas divididas também criam o valor a receber.</span></div>
+      <div id="card-purchase-preview" class="form-warning hidden" aria-live="polite"></div>
+      <div id="legacy-card-reconcile" class="form-warning hidden"><label><input id="field-reconcileCardPurchase" name="reconcileCardPurchase" type="checkbox"> O limite utilizado atual já inclui esta compra. Vincule-a à fatura sem descontar o limite novamente.</label></div>
+      ${selectField("Tipo de lançamento", "transactionKind", kindOptions, transactionKind(item))}
+      <div class="field full income-kind-field ${item.type === "income" ? "" : "hidden"}"><label for="field-incomeKind">Tipo de receita</label><select id="field-incomeKind" name="incomeKind">${incomeOptions.map((option) => `<option value="${option.value}" ${option.value === (item.incomeKind || "salary") ? "selected" : ""}>${option.label}</option>`).join("")}</select></div>
+      <div class="form-divider"></div>
+      <div class="field full allocation-field"><label for="field-allocation">Responsável pela despesa</label><select id="field-allocation" name="allocation">${allocationOptions.map((option) => `<option value="${option.value}" ${option.value === itemAllocation ? "selected" : ""}>${option.label}</option>`).join("")}</select><span class="hint">Despesas divididas entram só pela sua parte. Valores de terceiros não entram nos gastos pessoais.</span></div>
+      <div class="field category-field"><label for="field-category">Categoria</label><select id="field-category" name="category">${categoryOptions(itemCategory)}</select></div>
+      <div class="nature-field">${natureSelect(item.natureza)}</div>
+      <div class="field shared-field ${itemAllocation === "shared" ? "" : "hidden"}"><label for="field-personalAmount">Sua parte</label><input id="field-personalAmount" name="personalAmount" type="text" inputmode="decimal" value="${!Number(item.personalAmount) ? "" : Number(item.personalAmount).toFixed(2)}" placeholder="0,00"></div>
+      <div class="field shared-field ${itemAllocation === "shared" ? "" : "hidden"}"><label for="field-person">Quem reembolsa</label><input id="field-person" name="person" list="known-people" value="${esc(item.person || "")}" placeholder="Selecione ou digite um nome"></div>
+      ${knownPeopleMarkup()}
+      ${selectField("Situação", "status", statusOptions, item.status || (item.type === "income" ? "received" : "bill"))}
+      <div class="field full"><label for="field-note">Observação</label><input id="field-note" name="note" value="${esc(item.note || "")}" placeholder="Opcional"></div>
+      <div class="form-warning">Registros importados servem para consulta e classificação. Somente este novo registro será somado ao total-base do mês.</div>`;
+    modalFrame(record ? "Editar lançamento" : "Novo lançamento", "Registre sua parte e deixe o app atualizar o resumo mensal.", form, "transaction", record?.id || "");
+    const typeSelect = $("#field-type", $("#modal-root"));
+    const allocationSelect = $("#field-allocation", $("#modal-root"));
+    const sourceSelect = $("#field-source", $("#modal-root"));
+    const statusSelect = $("#field-status", $("#modal-root"));
+    const transactionKindSelect = $("#field-transactionKind", $("#modal-root"));
+    let updateCardPurchase = () => {};
+    const update = () => {
+      const isIncome = typeSelect.value === "income";
+      $(".allocation-field", $("#modal-root")).classList.toggle("hidden", isIncome);
+      $(".category-field", $("#modal-root")).classList.toggle("hidden", isIncome);
+      $(".nature-field", $("#modal-root")).classList.toggle("hidden", isIncome);
+      $(".card-source-hint", $("#modal-root")).classList.toggle("hidden", isIncome);
+      $(".income-kind-field", $("#modal-root")).classList.toggle("hidden", !isIncome);
+      $$(".shared-field", $("#modal-root")).forEach((element) => element.classList.toggle("hidden", isIncome || allocationSelect.value !== "shared"));
+      $("#field-personalAmount", $("#modal-root")).required = !isIncome && allocationSelect.value === "shared";
+      $("#field-person", $("#modal-root")).required = !isIncome && allocationSelect.value === "shared";
+      const wanted = isIncome ? [ { value: "received", label: "Recebido" }, { value: "due", label: "A receber" } ] : [ { value: "bill", label: "Na fatura" }, { value: "due", label: "A pagar" }, { value: "paid", label: "Pago" } ];
+      const current = statusSelect.value;
+      statusSelect.innerHTML = wanted.map((option) => `<option value="${option.value}" ${option.value === current ? "selected" : ""}>${option.label}</option>`).join("");
+      if (!wanted.some((option) => option.value === current)) statusSelect.value = wanted[0].value;
+      updateCardPurchase();
+    };
+    updateCardPurchase = () => {
+      const preview = $("#card-purchase-preview", $("#modal-root"));
+      const reconcileBox = $("#legacy-card-reconcile", $("#modal-root"));
+      const reconcileInput = $("#field-reconcileCardPurchase", $("#modal-root"));
+      const isExplicitCard = sourceSelect.value.startsWith("card:");
+      const cardSelection = transactionCardForSource(sourceSelect.value, transactionKindSelect.value);
+      const isCardExpense = typeSelect.value === "expense" && Boolean(cardSelection.card);
+      statusSelect.disabled = isCardExpense;
+      transactionKindSelect.disabled = typeSelect.value === "expense" && isExplicitCard;
+      if (typeSelect.value === "expense" && cardSelection.ambiguous) {
+        preview.classList.remove("hidden");
+        preview.textContent = "Há mais de um cartão cadastrado neste banco. Selecione o cartão específico para atualizar o limite e vincular a fatura.";
+        reconcileBox.classList.add("hidden");
+        reconcileInput.checked = false;
+        return;
+      }
+      if (typeSelect.value === "expense" && cardSelection.missing) {
+        preview.classList.remove("hidden");
+        preview.textContent = "Nenhum cartão está cadastrado neste banco. Cadastre-o em Contas e cartões para acompanhar limite e fatura automaticamente.";
+        reconcileBox.classList.add("hidden");
+        reconcileInput.checked = false;
+        return;
+      }
+      if (!isCardExpense) { preview.classList.add("hidden"); preview.textContent = ""; reconcileBox.classList.add("hidden"); reconcileInput.checked = false; return; }
+      const card = cardSelection.card;
+      if (!card) { preview.classList.add("hidden"); reconcileBox.classList.add("hidden"); reconcileInput.checked = false; return; }
+      statusSelect.value = "bill";
+      transactionKindSelect.value = "credit";
+      const date = $("#field-date", $("#modal-root")).value;
+      const amountText = $("#field-amount", $("#modal-root")).value;
+      const amount = amountText ? parseAmount(amountText) : 0;
+      const isLegacyCardPurchase = Boolean(record && record.type === "expense" && record.cardUsageAppliedAmount == null && !record.baseline);
+      const canReconcileLegacy = Boolean(isLegacyCardPurchase
+        && (!record.cardId || record.cardId === card.id) && (!record.bankId || record.bankId === card.bankId));
+      reconcileBox.classList.toggle("hidden", !canReconcileLegacy);
+      if (!canReconcileLegacy) reconcileInput.checked = false;
+      if (isLegacyCardPurchase) {
+        preview.classList.remove("hidden");
+        preview.textContent = !canReconcileLegacy
+          ? "Este lançamento está associado a outro banco ou cartão. Para evitar alterar o limite errado, confira o cartão antes de vincular."
+          : reconcileInput.checked
+            ? "O lançamento será vinculado à fatura; o limite atual será preservado e só a diferença de valor será aplicada."
+            : "Este lançamento é anterior à automação. Se você já incluiu o valor no limite, marque a caixa abaixo para vinculá-lo à fatura sem duplicar o limite.";
+        return;
+      }
+      const oldPayment = record?.invoicePaymentId ? data.payments.find((entry) => entry.id === record.invoicePaymentId) : null;
+      const oldUsage = record?.cardUsageAppliedCardId === card.id && !oldPayment?.paid ? Number(record.cardUsageAppliedAmount || 0) : 0;
+      const projectedAvailable = fromCents(toCents(card.total || 0) - toCents(card.used || 0) + toCents(oldUsage) - (Number.isFinite(amount) ? toCents(amount) : 0));
+      const cycle = cardInvoiceCycle(card, date);
+      preview.classList.remove("hidden");
+      preview.textContent = cycle
+        ? `Compra no cartão: limite atualizado automaticamente. Fatura com vencimento em ${dateText(cycle.dueDate)}${cycle.projected ? " (ciclo estimado a partir das datas cadastradas)" : ""}. Crédito disponível após salvar: ${money(projectedAvailable)}.`
+        : card.closingDate && card.dueDate
+          ? "O limite será atualizado, mas fechamento e vencimento parecem pertencer a ciclos diferentes. Revise as datas do cartão antes de salvar."
+          : "O limite será atualizado automaticamente. Para gerar a fatura correta, informe o próximo fechamento e vencimento deste cartão em Contas e cartões.";
+    };
+    typeSelect.addEventListener("change", update);
+    allocationSelect.addEventListener("change", update);
+    sourceSelect.addEventListener("change", updateCardPurchase);
+    transactionKindSelect.addEventListener("change", updateCardPurchase);
+    $("#field-reconcileCardPurchase", $("#modal-root")).addEventListener("change", updateCardPurchase);
+    $("#field-date", $("#modal-root")).addEventListener("input", updateCardPurchase);
+    $("#field-amount", $("#modal-root")).addEventListener("input", updateCardPurchase);
+    update();
+  }
+
+  function openPaymentModal(item = null) {
+    const primary = data.bankAccounts.find((account) => account.id === data.primaryBankAccountId);
+    const record = item || { name: "", dueDate: localToday(), amount: "", includedAmount: "", account: primary ? bankName(primary.bankId) : "Sem conta", bankId: primary?.bankId || "", bankAccountId: primary?.id || "", paid: false, note: "" };
+    const source = accountOrCardOptions(record);
+    const paidOptions = [{ value: "false", label: "Em aberto" }, { value: "true", label: "Pago" }];
+    const form = `${field("Nome do pagamento", "name", record.name, { required: true, full: true, placeholder: "Ex.: aluguel, fatura do cartão" })}
+      ${field("Vencimento", "dueDate", record.dueDate || localToday(), { type: "date", required: true })}
+      ${selectField("Conta ou cartão", "source", source.options, source.selected || source.options[0]?.value)}
+      ${field("Valor original", "amount", Number(record.amount || 0).toFixed(2), { required: true, placeholder: "0,00" })}
+      ${field("Valor que entra no total", "includedAmount", Number(record.includedAmount ?? record.amount ?? 0).toFixed(2), { required: true, hint: "Pode ser menor se houver ajuste para não contar duas vezes." })}
+      ${selectField("Situação", "paid", paidOptions, String(Boolean(record.paid)))}
+      <div class="field full"><label for="field-note">Observação</label><input id="field-note" name="note" value="${esc(record.note || "")}" placeholder="Opcional"></div>`;
+    modalFrame(item ? "Editar pagamento" : "Novo pagamento", "O valor previsto pode ser ajustado para evitar duplicidades.", form, "payment", item?.id || "");
+  }
+
+  function openRecurringModal(item = null) {
+    const primary = data.bankAccounts.find((account) => account.id === data.primaryBankAccountId);
+    const fallbackCard = data.creditLimits[0];
+    const record = item || { name: "", amountCents: 0, chargeDay: 1, frequency: "monthly", startDate: localToday(), category: "subscriptions", active: true, account: primary ? bankName(primary.bankId) : fallbackCard ? bankName(fallbackCard.bankId, fallbackCard.name) : "", bankId: primary?.bankId || fallbackCard?.bankId || "", bankAccountId: primary?.id || "", cardId: "" };
+    const source = accountOrCardOptions(record);
+    const frequencyOptions = [{ value: "monthly", label: "Mensal" }, { value: "annual", label: "Anual" }];
+    const categories = data.categories.map((category) => ({ value: category.id, label: categoryLabel(category.id) }));
+    const form = `${field("Assinatura ou cobrança", "name", record.name || "", { required: true, full: true, placeholder: "Ex.: Spotify, ChatGPT, Internet" })}${field("Valor", "amount", record.amountCents != null ? fromCents(record.amountCents).toFixed(2) : Number(record.amount || 0).toFixed(2), { required: true, placeholder: "0,00" })}${selectField("Frequência", "frequency", frequencyOptions, record.frequency || "monthly")}${field("Dia da cobrança", "chargeDay", record.chargeDay || 1, { type: "number", min: 1, max: 31, step: 1, required: true, hint: "Em meses mais curtos, será usado o último dia do mês." })}${field("Primeira cobrança", "startDate", record.startDate || localToday(), { type: "date", required: true })}${selectField("Forma de pagamento", "source", source.options, source.selected || source.options[0]?.value, true)}${selectField("Categoria", "category", categories, record.category || "subscriptions")}<div class="form-warning">As cobranças ficam como projeções. Elas não alteram saldos, limite ou despesas realizadas até você registrar o pagamento.</div>`;
+    modalFrame(item ? "Editar recorrência" : "Nova assinatura ou cobrança", "Cadastre o valor e as datas para acompanhar as próximas cobranças.", form, "recurring", item?.id || "");
+  }
+
+  function openReceivableModal(item = null) {
+    const record = item || { person: "", description: "", amount: "", dueDate: "", paid: false };
+    const paidOptions = [{ value: "false", label: "Em aberto" }, { value: "true", label: "Pago" }];
+    const form = `${field("Pessoa", "person", record.person, { required: true, placeholder: "Nome" })}
+      ${field("Valor", "amount", record.amount === "" ? "" : Number(record.amount).toFixed(2), { required: true, placeholder: "0,00" })}
+      ${field("Descrição", "description", record.description, { required: true, full: true, placeholder: "Ex.: compra dividida" })}
+      ${field("Prazo combinado", "dueDate", record.dueDate || "", { type: "date" })}
+      ${selectField("Situação", "paid", paidOptions, String(Boolean(record.paid)))}`;
+    modalFrame(item ? "Editar valor a receber" : "Novo valor a receber", "Acompanhe o valor e marque quando o reembolso chegar.", form, "receivable", item?.id || "");
+  }
+
+  function openInstallmentModal(item = null) {
+    const defaultCard = data.creditLimits.find((card) => bankKey(bankName(card.bankId, card.name)) === bankKey("Mercado Pago")) || data.creditLimits[0];
+    const nextPeriod = addMonths(periodOf(localToday()), 1);
+    const record = item || { name: "", account: defaultCard ? bankName(defaultCard.bankId, defaultCard.name) : "", bankId: defaultCard?.bankId || "", cardId: defaultCard?.id || "", monthlyAmount: "", remainingCount: 1, firstDueMonth: nextPeriod, owner: "" };
+    const cardSource = cardSelectionOptions(record);
+    const form = `${field("Compra", "name", record.name, { required: true, full: true, placeholder: "Ex.: monitor, celular" })}
+      ${field("Valor por parcela", "monthlyAmount", record.monthlyAmount === "" ? "" : Number(record.monthlyAmount).toFixed(2), { required: true, placeholder: "0,00" })}
+      ${field("Parcelas restantes", "remainingCount", record.remainingCount, { type: "number", min: 1, step: 1, required: true })}
+      ${field("Primeira parcela", "firstDueMonth", record.firstDueMonth || nextPeriod, { type: "month", required: true })}
+      ${selectField("Cartão", "source", cardSource.options, cardSource.selected, true)}
+      <div class="field"><label for="field-owner">Responsável pela despesa</label><input id="field-owner" name="owner" list="known-people" value="${esc(record.owner || "")}" placeholder="Selecione ou digite um nome" required></div>
+      ${knownPeopleMarkup()}
+      <div class="form-warning">O app calcula o valor futuro multiplicando a parcela mensal pela quantidade restante.</div>`;
+    modalFrame(item ? "Editar parcelamento" : "Novo parcelamento", "Controle o saldo futuro e a previsão mensal separadamente das faturas.", form, "installment", item?.id || "");
+  }
+
+  function openBalancesModal() {
+    const defaults = [{ id: "account", name: "Conta sem banco", amount: 0 }, { id: "wallet", name: "Carteira", amount: 0 }, { id: "cofrinho", name: "Cofrinho", amount: 0 }];
+    const editableBalances = [...defaults.map((base) => data.balances.find((item) => item.id === base.id) || base), ...data.balances.filter((item) => !defaults.some((base) => base.id === item.id))];
+    const form = editableBalances.map((item) => field(item.id === "account" ? "Conta sem banco" : item.name, item.id, Number(item.amount || 0).toFixed(2), { required: true, placeholder: "0,00" })).join("") + `<div class="form-warning">Use Conta sem banco apenas para um saldo sem instituição vinculada. Para acompanhar uma conta bancária, adicione-a em Contas e cartões.</div>`;
+    modalFrame("Editar saldos", "Atualize os valores que você tem disponíveis.", form, "balances");
+  }
+
+  function openBankModal(item = null) {
+    const form = `${field("Nome do banco ou instituição", "name", item?.name || "", { required: true, full: true, placeholder: "Ex.: Banco do Brasil" })}<div class="form-warning">Cadastre o banco uma vez. Depois você poderá vinculá-lo a várias contas, cartões e investimentos.</div>`;
+    modalFrame(item ? "Editar instituição" : "Cadastrar instituição", "Bancos cadastrados aparecem nos formulários de contas, cartões e investimentos.", form, "bank", item?.id || "");
+  }
+
+  function openBankAccountModal(item = null) {
+    const record = item || { bankId: data.banks[0]?.id || "", name: "", type: "checking", amount: "" };
+    const accountTypes = [{ value: "checking", label: "Conta corrente" }, { value: "savings", label: "Poupança" }, { value: "payment", label: "Conta de pagamento" }, { value: "other", label: "Outra conta" }];
+    const primaryOptions = [{ value: "true", label: "Sim, deixar como principal" }, { value: "false", label: "Não" }];
+    const isPrimary = String((item && item.id === data.primaryBankAccountId) || (!item && !data.primaryBankAccountId));
+    const optionalCard = item ? "" : `<div class="form-divider"></div><div class="field full"><label>Cartão neste banco <span class="optional-label">opcional</span></label><span class="hint">Você pode cadastrar a conta e um cartão do mesmo banco de uma só vez.</span></div>${field("Nome do cartão", "cardName", "", { placeholder: "Ex.: Gold, Platinum" })}${field("Limite total", "cardTotal", "", { placeholder: "0,00" })}${field("Limite utilizado", "cardUsed", "", { placeholder: "0,00" })}${field("Próximo fechamento", "cardClosingDate", "", { type: "date", hint: "Informe a data indicada pelo banco." })}${field("Próximo vencimento", "cardDueDate", "", { type: "date", hint: "Pode variar em fins de semana e feriados." })}`;
+    const form = `${selectField("Banco", "bankId", bankSelectOptions(), record.bankId, true, "required")}${field("Nome da conta", "name", record.name || "", { required: true, placeholder: "Ex.: Conta corrente", full: true })}${selectField("Tipo de conta", "type", accountTypes, record.type || "checking")}${field("Saldo atual", "amount", record.amount === "" ? "" : Number(record.amount || 0).toFixed(2), { required: true, placeholder: "0,00" })}${selectField("Conta principal", "isPrimary", primaryOptions, isPrimary, true)}${optionalCard}<div class="form-warning">A conta principal aparece primeiro em Contas e cartões. O saldo é somado ao dinheiro registrado. Para incluir apenas um cartão, use “Só cartão”.</div>`;
+    modalFrame(item ? "Editar conta bancária" : "Adicionar conta e cartão", "Escolha um banco cadastrado e informe o saldo. Se quiser, inclua também um cartão.", form, "bank-account", item?.id || "");
+  }
+
+  function openCardModal(item = null) {
+    const record = item || { bankId: data.banks[0]?.id || "", cardName: "", total: "", used: "", closingDate: "", dueDate: "" };
+    const form = `${selectField("Banco", "bankId", bankSelectOptions(), record.bankId, true, "required")}${field("Nome do cartão", "cardName", record.cardName || "", { required: true, full: true, placeholder: "Ex.: Gold, Platinum, Cartão virtual" })}${field("Limite total", "total", record.total == null || record.total === "" ? "" : Number(record.total).toFixed(2), { required: true, placeholder: "0,00" })}${field("Limite utilizado", "used", record.used == null || record.used === "" ? "" : Number(record.used).toFixed(2), { required: true, placeholder: "0,00" })}${field("Próximo fechamento", "closingDate", record.closingDate || "", { type: "date", required: true, hint: "Data informada pelo banco para a próxima fatura." })}${field("Próximo vencimento", "dueDate", record.dueDate || "", { type: "date", required: true, hint: "Atualize manualmente se o calendário mudar." })}<div class="form-warning">Um banco pode ter vários cartões. O app não calcula as datas por dia fixo; informe as datas exibidas pelo banco e atualize a cada ciclo.</div>`;
+    modalFrame(item ? "Editar cartão" : "Adicionar cartão", "Selecione a instituição, informe o limite e ajuste as datas da fatura.", form, "card", item?.id || "");
+  }
+
+  function openCreditModal() {
+    const form = data.creditLimits.map((item, index) => `<div class="form-divider"></div><div class="field full"><label>${esc(item.name)}</label><span class="hint">Informe o nome do cartão, o limite total e o valor utilizado.</span></div>${field("Nome do cartão", `cardName-${index}`, item.cardName || "", { required: true, full: true, placeholder: "Ex.: Gold, Platinum" })}${field("Limite total", `total-${index}`, Number(item.total).toFixed(2), { required: true })}${field("Utilizado", `used-${index}`, Number(item.used).toFixed(2), { required: true })}`).join("") + `<div class="form-warning">O crédito disponível é calculado pela diferença entre o limite total e o utilizado.</div>`;
+    modalFrame("Editar cartões", "Ajuste os nomes e os valores informados para cada cartão.", form, "credit");
+  }
+
+  function openOverdraftModal() {
+    const record = data.overdraft || { limit: null, used: null };
+    const form = `${field("Limite do cheque especial", "limit", record.limit == null ? "" : Number(record.limit).toFixed(2), { placeholder: "Não informado" })}${field("Valor utilizado", "used", record.used == null ? "" : Number(record.used).toFixed(2), { placeholder: "Não informado" })}<div class="form-warning">Deixe em branco quando não tiver a informação. O app não estima juros, tarifas nem saldo bancário.</div>`;
+    modalFrame("Cheque especial", "Informe os valores que aparecem no seu banco.", form, "overdraft");
+  }
+
+  function openCategoryModal() {
+    const groups = seed.categories.filter(item => item.id !== "uncategorized").map(item => ({ value: item.id, label: item.name }));
+    const form = field("Nome da subcategoria", "name", "", { required: true, full: true, placeholder: "Ex.: Supermercado" })
+      + selectField("Categoria principal", "parentId", groups, "food", true, "required");
+    modalFrame("Nova subcategoria", "Escolha onde organizar os próximos lançamentos.", form, "category");
+  }
+
+  function openBudgetModal(item = null) {
+    const record = item || { period: view.planMonth, categoryId: data.categories[0]?.id || "food", limit: "" };
+    const periods = [...new Set([...periodsAvailable(), record.period].filter(Boolean))].sort();
+    const form = `${selectField("Mês", "period", periods.map((period) => ({ value: period, label: monthText(period, true) })), record.period, true)}${selectField("Categoria", "categoryId", data.categories.map((category) => ({ value: category.id, label: categoryLabel(category.id) })), record.categoryId, true)}${field("Limite para este mês", "limit", record.limit === "" ? "" : Number(record.limit).toFixed(2), { required: true, placeholder: "0,00", full: true })}<div class="form-warning">O limite serve para comparação visual. Ele não altera seus lançamentos nem cria uma despesa.</div>`;
+    modalFrame(item ? "Editar limite mensal" : "Definir limite mensal", "Escolha a categoria e o valor que deseja acompanhar.", form, "budget", item?.id || "");
+  }
+
+  function openGoalModal(item = null, presetKind = "") {
+    const record = item || { name: "", target: "", current: presetKind === "emergency" ? emergencyCurrent() : "", dueDate: "", kind: presetKind || "savings", monthlyContribution: "" };
+    const kindOptions = [{ value: "savings", label: "Meta pessoal" }, { value: "emergency", label: "Reserva de emergência" }];
+    const current = record.kind === "emergency" ? emergencyCurrent() : record.current;
+    const currentField = field(record.kind === "emergency" ? "Saldo atual do Cofrinho" : "Já guardado", "current", current === "" ? "" : Number(current || 0).toFixed(2), { required: true, placeholder: "0,00", extra: record.kind === "emergency" ? "readonly" : "" });
+    const form = `${field("Nome da meta", "name", record.name, { required: true, full: true, placeholder: "Ex.: Reserva de emergência" })}${selectField("Tipo", "kind", kindOptions, record.kind || "savings", true)}${field("Valor desejado", "target", record.target === "" ? "" : Number(record.target).toFixed(2), { required: true, placeholder: "0,00" })}${currentField}${field("Aporte mensal desejado", "monthlyContribution", record.monthlyContribution === "" ? "" : Number(record.monthlyContribution || 0).toFixed(2), { placeholder: "Opcional" })}${field("Data desejada", "dueDate", record.dueDate || "", { type: "date" })}<div class="form-warning">Em metas comuns, o progresso é informado por você. Na reserva de emergência, o valor atual acompanha o saldo do Cofrinho. A previsão mensal é uma estimativa simples, sem rendimento.</div>`;
+    modalFrame(item?.id ? "Editar meta" : "Nova meta", "Acompanhe o objetivo no painel de planejamento.", form, "goal", item?.id || "");
+    const kindSelect = $("#field-kind", $("#modal-root"));
+    const currentInput = $("#field-current", $("#modal-root"));
+    const currentLabel = $("label[for='field-current']", $("#modal-root"));
+    kindSelect.addEventListener("change", () => {
+      const isEmergency = kindSelect.value === "emergency";
+      currentLabel.textContent = isEmergency ? "Saldo atual do Cofrinho" : "Já guardado";
+      currentInput.readOnly = isEmergency;
+      if (isEmergency) currentInput.value = emergencyCurrent() ? emergencyCurrent().toFixed(2) : "";
+    });
+  }
+
+  function openContributionModal(goal) {
+    const isEmergency = goal.kind === "emergency";
+    const sources = data.balances.filter((item) => item.id !== "cofrinho");
+    const sourceOptions = [
+      ...data.bankAccounts.map((item) => ({ value: `account:${item.id}`, label: `${bankName(item.bankId)} · ${item.name} · ${money(item.amount)}` })),
+      ...sources.map((item) => ({ value: `balance:${item.id}`, label: `${item.name} · ${money(item.amount)}` }))
+    ];
+    const firstSource = sourceOptions.find((option) => Number(data.bankAccounts.find((account) => `account:${account.id}` === option.value)?.amount ?? sources.find((balance) => `balance:${balance.id}` === option.value)?.amount ?? 0) > 0)?.value || sourceOptions[0]?.value || "";
+    const form = `${field("Valor guardado", "amount", "", { required: true, placeholder: "0,00", full: true })}${isEmergency ? selectField("Sai de", "source", sourceOptions, firstSource, true) : ""}<div class="form-warning">${isEmergency ? "O valor será transferido do saldo escolhido para o Cofrinho, atualizando os dois saldos." : "Este registro atualiza apenas o progresso da meta e não movimenta os saldos."}</div>`;
+    modalFrame("Registrar valor guardado", `Meta: ${goal.name}.`, form, "contribution", goal.id);
+  }
+
+  function openInvestmentModal(item = null) {
+    const record = item || { name: "", type: "Investimento", institution: "", institutionId: "", currentValue: "", returnRate: "", note: "" };
+    const types = ["Investimento", "Reserva", "Poupança", "Renda fixa", "Ações", "Fundo", "Outro"].map((name) => ({ value: name, label: name }));
+    const institutionId = record.institutionId || data.banks.find((bank) => bankKey(bank.name) === bankKey(record.institution))?.id || "";
+    const institutionOptions = [{ value: "", label: "Sem banco vinculado" }, ...bankSelectOptions()];
+    const form = `${field("Nome do ativo", "name", record.name, { required: true, full: true, placeholder: "Ex.: CDB, reserva, fundo" })}${selectField("Tipo", "type", types, record.type || "Investimento")}${selectField("Banco", "institutionId", institutionOptions, institutionId)}${field("Valor atual", "currentValue", Number(investmentValue(record) || 0).toFixed(2), { required: true, placeholder: "0,00" })}${field("Taxa anual informada (%)", "returnRate", record.returnRate == null ? "" : String(record.returnRate).replace(".", ","), { placeholder: "Opcional", hint: "Informativa; o app não calcula rendimento." })}${field("Observação", "note", record.note || "", { full: true, placeholder: "Opcional" })}${record.linkedBalanceId ? '<div class="form-warning">Este ativo está vinculado a um saldo. Alterar o valor também atualiza o saldo correspondente.</div>' : ""}`;
+    modalFrame(item ? "Editar ativo" : "Adicionar ativo", "Informe o valor atual que deseja acompanhar.", form, "investment", item?.id || "");
+  }
+
+  function getFormValue(form, name) {
+    const input = form.elements.namedItem(name);
+    return input?.value || (input?.dataset.defaultZero ? "0" : "");
+  }
+
+  function recordTransaction(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.transactions.find((item) => item.id === recordId) : null;
+    const type = getFormValue(form, "type");
+    const amount = parseAmount(getFormValue(form, "amount"));
+    const description = getFormValue(form, "description").trim();
+    if (!description || !Number.isFinite(amount) || amount <= 0) return showToast("Confira a descrição e informe um valor maior que zero.", true);
+    const allocation = type === "income" ? "income" : getFormValue(form, "allocation");
+    const personalInput = parseAmount(getFormValue(form, "personalAmount"));
+    const person = getFormValue(form, "person").trim();
+    let personalAmount = type === "income" ? 0 : allocation === "other" || allocation === "unknown" ? 0 : allocation === "shared" ? personalInput : amount;
+    if (allocation === "shared" && (!Number.isFinite(personalAmount) || personalAmount < 0 || personalAmount > amount)) return showToast("Sua parte deve estar entre zero e o valor total.", true);
+    if (allocation === "shared" && !person) return showToast("Informe quem deve reembolsar a parte compartilhada.", true);
+    const enteredKind = getFormValue(form, "transactionKind") || "unknown";
+    const cardSelection = transactionCardForSource(getFormValue(form, "source"), enteredKind);
+    if (type === "expense" && cardSelection.ambiguous) return showToast("Este banco tem mais de um cartão. Selecione o cartão específico para registrar a compra.", true);
+    const source = cardSelection.source;
+    const date = getFormValue(form, "date");
+    const item = {
+      id: old?.id || id("txn"), type, date, description,
+      amount, ...source, allocation,
+      transactionKind: type === "income" ? "unknown" : source.cardId ? "credit" : enteredKind,
+      category: type === "income" ? "" : getFormValue(form, "category") || "uncategorized",
+      natureza: type === "expense" && ["Essencial", "Estilo de vida"].includes(getFormValue(form, "natureza")) ? getFormValue(form, "natureza") : "",
+      incomeKind: type === "income" ? (getFormValue(form, "incomeKind") || "other") : "",
+      personalAmount, status: type === "expense" && source.cardId ? "bill" : getFormValue(form, "status"), person,
+      note: getFormValue(form, "note").trim(), linkedReceivableId: old?.linkedReceivableId || ""
+    };
+    if (person) data.people = [...new Set([...(data.people || []), person])];
+    if (old?.recurringId) {
+      item.recurringId = old.recurringId;
+      item.recurringPeriod = old.recurringPeriod;
+      item.recurringOccurrenceKey = old.recurringOccurrenceKey;
+    }
+    if (type === "income") item.status = getFormValue(form, "status") || "received";
+    const oldHasCardTracking = old?.cardUsageAppliedAmount != null;
+    const reconcileLegacyCard = Boolean(old && !oldHasCardTracking && !old.baseline && type === "expense" && source.cardId
+      && form.elements.namedItem("reconcileCardPurchase")?.checked);
+    const preserveCardBilling = oldHasCardTracking && old.type === "expense" && type === "expense"
+      && old.cardUsageAppliedCardId === source.cardId && old.amount === amount && old.date === date;
+    const legacyCardRecord = Boolean(old && !oldHasCardTracking && source.cardId && !reconcileLegacyCard);
+    if (reconcileLegacyCard) {
+      const card = data.creditLimits.find((entry) => entry.id === source.cardId);
+      const previousPending = card ? pendingCardUsage(card.id) : 0;
+      const currentManualBase = card ? fromCents(toCents(card.used || 0) - toCents(previousPending)) : 0;
+      const previouslyIncluded = Number(old.amount || 0);
+      if (!card || currentManualBase + 0.001 < previouslyIncluded) return showToast("O limite utilizado atual não cobre esta compra. Confira o cartão antes de vinculá-la.", true);
+      card.manualUsedBase = fromCents(toCents(currentManualBase) - toCents(previouslyIncluded));
+    }
+    if (preserveCardBilling) {
+      ["cardUsageAppliedAmount", "cardUsageAppliedCardId", "invoiceDueDate", "invoicePaymentId", "invoiceContribution"].forEach((key) => { item[key] = old[key]; });
+    } else if (oldHasCardTracking) {
+      unlinkCardPurchaseFromInvoice(old);
+    }
+    if (old) data.transactions = data.transactions.map((transaction) => transaction.id === old.id ? item : transaction);
+    else data.transactions.push(item);
+    if (oldHasCardTracking && !preserveCardBilling) syncCardUsage(old.cardUsageAppliedCardId);
+
+    if (old?.linkedReceivableId && !(item.type === "expense" && item.allocation === "shared" && item.person)) {
+      data.receivables = data.receivables.filter((receipt) => receipt.id !== old.linkedReceivableId || receipt.paid);
+      item.linkedReceivableId = "";
+    }
+
+    if (item.type === "expense" && item.allocation === "shared" && item.person) {
+      const returned = fromCents(toCents(item.amount) - toCents(item.personalAmount));
+      if (returned > 0 && reconcileLegacyCard && !item.linkedReceivableId) {
+        const linkedIds = new Set(data.transactions.filter((entry) => entry.id !== item.id).map((entry) => entry.linkedReceivableId).filter(Boolean));
+        const matchingReceivables = data.receivables.filter((entry) => !linkedIds.has(entry.id)
+          && entry.person.trim().toLocaleLowerCase("pt-BR") === item.person.toLocaleLowerCase("pt-BR")
+          && round(Number(entry.amount || 0)) === returned
+          && String(entry.description || "").trim().toLocaleLowerCase("pt-BR") === item.description.toLocaleLowerCase("pt-BR"));
+        if (matchingReceivables.length === 1) item.linkedReceivableId = matchingReceivables[0].id;
+      }
+      const existing = data.receivables.find((receipt) => receipt.id === item.linkedReceivableId);
+      if (returned > 0) {
+        if (existing) {
+          const changed = existing.person !== item.person || Number(existing.amount) !== returned;
+          existing.person = item.person;
+          existing.description = item.description;
+          existing.amount = returned;
+          if (changed) existing.paid = false;
+        } else {
+          const receipt = { id: id("recv"), person: item.person, description: item.description, amount: returned, dueDate: "", paid: false };
+          data.receivables.push(receipt);
+          item.linkedReceivableId = receipt.id;
+        }
+      } else {
+        if (existing && !existing.paid) data.receivables = data.receivables.filter((receipt) => receipt.id !== existing.id);
+        item.linkedReceivableId = "";
+      }
+    }
+    const cardEffect = preserveCardBilling || legacyCardRecord ? null : applyCardPurchase(item);
+    const cardInvoiceDueDate = cardEffect?.cycle?.dueDate || (preserveCardBilling ? old.invoiceDueDate : "");
+    if (item.linkedReceivableId) {
+      const receivable = data.receivables.find((entry) => entry.id === item.linkedReceivableId);
+      if (receivable?.autoInvoiceDueDate && !cardInvoiceDueDate) {
+        receivable.dueDate = "";
+        delete receivable.autoInvoiceDueDate;
+      } else if (receivable && cardInvoiceDueDate && (!receivable.dueDate || receivable.autoInvoiceDueDate)) {
+        receivable.dueDate = cardInvoiceDueDate;
+        receivable.autoInvoiceDueDate = true;
+      }
+    }
+    closeModal();
+    view.expenseMonth = periodOf(item.date);
+    view.page = "expenses";
+    const linkedReceivable = item.linkedReceivableId ? data.receivables.find((entry) => entry.id === item.linkedReceivableId && !entry.paid) : null;
+    const receivableNote = linkedReceivable ? ` · ${money(linkedReceivable.amount)} a receber de ${linkedReceivable.person}` : "";
+    const cardDatesInvalid = Boolean(cardEffect?.card.closingDate && cardEffect?.card.dueDate && !cardInvoiceDatesValid(cardEffect.card));
+    const cardNote = cardEffect?.cycle ? ` · fatura ${dateText(cardEffect.cycle.dueDate)}` : cardEffect ? cardDatesInvalid ? " · revisar datas da fatura" : " · fechamento e vencimento pendentes" : "";
+    const unregisteredCard = item.type === "expense" && enteredKind === "credit" && source.bankId && !source.cardId;
+    const message = cardEffect?.cycle ? `Compra registrada · fatura vence ${dateText(cardEffect.cycle.dueDate)}${receivableNote}` : cardEffect ? cardDatesInvalid ? `Compra registrada e limite atualizado; revise as datas do cartão para definir a fatura${receivableNote}` : `Compra registrada; limite atualizado e fatura será vinculada quando as duas datas forem cadastradas${receivableNote}` : unregisteredCard ? "Compra registrada; cadastre o cartão para acompanhar limite e fatura" : old ? "Lançamento atualizado" : "Lançamento adicionado";
+    persist(message, { action: old ? "Atualizado" : "Adicionado", entity: item.type === "income" ? "Receita" : "Lançamento", name: item.description, detail: `${money(item.amount)} · ${item.account || "Sem conta"}${item.cardId ? ` · ${data.creditLimits.find((card) => card.id === item.cardId)?.cardName || "Cartão"}${item.invoiceDueDate ? ` · fatura vence ${dateText(item.invoiceDueDate)}` : ""}` : ""}${receivableNote} · ${categoryLabel(item.category || "uncategorized")}${cardNote}` });
+  }
+
+  function recordPayment(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.payments.find((item) => item.id === recordId) : null;
+    const amount = parseAmount(getFormValue(form, "amount"));
+    const includedAmount = parseAmount(getFormValue(form, "includedAmount"));
+    const name = getFormValue(form, "name").trim();
+    if (!name || !Number.isFinite(amount) || !Number.isFinite(includedAmount) || amount < 0 || includedAmount < 0) return showToast("Confira o nome e os valores do pagamento.", true);
+    const source = resolveAccountOrCard(getFormValue(form, "source"));
+    const item = { id: old?.id || id("pay"), name, dueDate: getFormValue(form, "dueDate"), amount, includedAmount, ...source, paid: getFormValue(form, "paid") === "true", note: getFormValue(form, "note").trim() };
+    if (old) data.payments = data.payments.map((payment) => payment.id === old.id ? item : payment);
+    else data.payments.push(item);
+    new Set([old?.cardId, item.cardId].filter(Boolean)).forEach(syncCardUsage);
+    view.commitmentMonth = periodOf(item.dueDate);
+    closeModal();
+    persist(old ? "Pagamento atualizado" : "Pagamento adicionado", { action: old ? "Atualizado" : "Adicionado", entity: "Pagamento", name: item.name, detail: `${money(item.amount)} · vence ${dateText(item.dueDate)}` });
+  }
+
+  function recordRecurringExpense(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.recurringExpenses.find((item) => item.id === recordId) : null;
+    const name = getFormValue(form, "name").trim();
+    const amountCents = toCents(parseAmount(getFormValue(form, "amount")));
+    const chargeDay = Number(getFormValue(form, "chargeDay"));
+    const frequency = getFormValue(form, "frequency");
+    const startDate = getFormValue(form, "startDate");
+    if (!name || amountCents <= 0 || !Number.isInteger(chargeDay) || chargeDay < 1 || chargeDay > 31 || !["monthly", "annual"].includes(frequency) || !validISODate(startDate)) return showToast("Confira o nome, valor, dia, frequência e data da primeira cobrança.", true);
+    const source = resolveAccountOrCard(getFormValue(form, "source"));
+    const item = { ...old, id: old?.id || id("recurring"), name, amountCents, chargeDay, frequency, startDate, category: getFormValue(form, "category"), ...source, active: old?.active !== false };
+    if (old) data.recurringExpenses = data.recurringExpenses.map((entry) => entry.id === old.id ? item : entry);
+    else data.recurringExpenses.push(item);
+    const generated = generateDueRecurringExpenses();
+    closeModal();
+    persist(generated ? `Recorrência salva · ${generated} cobrança(s) lançada(s)` : old ? "Recorrência atualizada" : "Recorrência cadastrada", { action: old ? "Atualizada" : "Adicionada", entity: "Recorrência", name, detail: `${money(fromCents(amountCents))} · ${frequency === "annual" ? "anual" : "mensal"} · dia ${chargeDay}${generated ? ` · ${generated} cobrança(s) efetivada(s)` : ""}` });
+  }
+
+  function recordReceivable(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.receivables.find((item) => item.id === recordId) : null;
+    const amount = parseAmount(getFormValue(form, "amount"));
+    const person = getFormValue(form, "person").trim();
+    const description = getFormValue(form, "description").trim();
+    if (!person || !description || !Number.isFinite(amount) || amount <= 0) return showToast("Informe pessoa, descrição e valor válido.", true);
+    const item = { id: old?.id || id("recv"), person, description, amount, dueDate: getFormValue(form, "dueDate"), paid: getFormValue(form, "paid") === "true" };
+    data.people = [...new Set([...(data.people || []), person])];
+    if (old) data.receivables = data.receivables.map((receipt) => receipt.id === old.id ? item : receipt);
+    else data.receivables.push(item);
+    closeModal();
+    persist(old ? "Valor a receber atualizado" : "Valor a receber adicionado", { action: old ? "Atualizado" : "Adicionado", entity: "Valor a receber", name: item.description, detail: `${money(item.amount)} · ${item.person}` });
+  }
+
+  function recordInstallment(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.installments.find((item) => item.id === recordId) : null;
+    const monthlyAmount = parseAmount(getFormValue(form, "monthlyAmount"));
+    const remainingCount = Number(getFormValue(form, "remainingCount"));
+    const name = getFormValue(form, "name").trim();
+    const firstDueMonth = getFormValue(form, "firstDueMonth");
+    if (!name || !Number.isFinite(monthlyAmount) || monthlyAmount <= 0 || !Number.isInteger(remainingCount) || remainingCount < 1 || !firstDueMonth) return showToast("Confira a compra, a parcela e a quantidade restante.", true);
+    const item = {
+      id: old?.id || id("inst"), name, ...resolveAccountOrCard(getFormValue(form, "source")), monthlyAmount,
+      remainingCount, remainingAmount: fromCents(toCents(monthlyAmount) * remainingCount), firstDueMonth,
+      endMonth: addMonths(firstDueMonth, remainingCount - 1), owner: getFormValue(form, "owner") || "Eu"
+    };
+    if (item.owner) data.people = [...new Set([...(data.people || []), item.owner])];
+    if (old) data.installments = data.installments.map((plan) => plan.id === old.id ? item : plan);
+    else data.installments.push(item);
+    view.planMonth = item.firstDueMonth;
+    closeModal();
+    persist(old ? "Parcelamento atualizado" : "Parcelamento adicionado", { action: old ? "Atualizado" : "Adicionado", entity: "Parcelamento", name: item.name, detail: `${item.remainingCount}x de ${money(item.monthlyAmount)} · ${bankName(item.bankId, item.account)}` });
+  }
+
+  function recordCategory(form) {
+    const name = getFormValue(form, "name").trim();
+    const parent = seed.categories.find(item => item.id === getFormValue(form, "parentId"));
+    if (!name || !parent || legacyGroup(name)) return showToast("Escolha uma categoria e informe um nome específico.", true);
+    if (data.categories.some(item => normalizedText(item.name) === normalizedText(name))) return showToast("Já existe uma categoria com esse nome.", true);
+    const category = { id: id("category"), name, parentId: parent.id, group: parent.group, color: parent.color };
+    const index = data.categories.findLastIndex(item => item.id === parent.id || item.parentId === parent.id);
+    data.categories.splice(index + 1, 0, category);
+    closeModal();
+    persist("Subcategoria adicionada", { action: "Adicionada", entity: "Subcategoria", name, detail: parent.name });
+  }
+
+  function recordBudget(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.monthlyBudgets.find((item) => item.id === recordId) : null;
+    const period = getFormValue(form, "period");
+    const categoryId = getFormValue(form, "categoryId");
+    const limit = parseAmount(getFormValue(form, "limit"));
+    if (!period || !data.categories.some((category) => category.id === categoryId) || !Number.isFinite(limit) || limit < 0) return showToast("Confira o mês, a categoria e o valor do limite.", true);
+    const existing = data.monthlyBudgets.find((item) => item.period === period && item.categoryId === categoryId && item.id !== old?.id);
+    const item = { id: old?.id || existing?.id || id("budget"), period, categoryId, limit };
+    data.monthlyBudgets = data.monthlyBudgets.filter((entry) => entry.id !== old?.id && entry.id !== existing?.id);
+    data.monthlyBudgets.push(item);
+    view.planMonth = period;
+    closeModal(); persist(old || existing ? "Limite atualizado" : "Limite mensal definido", { action: old || existing ? "Atualizado" : "Adicionado", entity: "Limite mensal", name: `${categoryById(categoryId).name} · ${monthText(period, true)}`, detail: money(limit) });
+  }
+
+  function recordGoal(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.goals.find((item) => item.id === recordId) : null;
+    const name = getFormValue(form, "name").trim();
+    const target = parseAmount(getFormValue(form, "target"));
+    const current = parseAmount(getFormValue(form, "current"));
+    const contributionText = getFormValue(form, "monthlyContribution").trim();
+    const monthlyContribution = contributionText ? parseAmount(contributionText) : 0;
+    const kind = getFormValue(form, "kind") === "emergency" ? "emergency" : "savings";
+    if (!name || !Number.isFinite(target) || target <= 0 || !Number.isFinite(current) || current < 0 || !Number.isFinite(monthlyContribution) || monthlyContribution < 0) return showToast("Informe o nome e um valor-alvo válido; confira também o aporte mensal.", true);
+    const item = { id: old?.id || id("goal"), name, target, current: kind === "emergency" ? emergencyCurrent() : current, dueDate: getFormValue(form, "dueDate"), kind, monthlyContribution };
+    if (old) data.goals = data.goals.map((goal) => goal.id === old.id ? item : goal);
+    else data.goals.push(item);
+    closeModal(); persist(old ? "Meta atualizada" : "Meta adicionada", { action: old ? "Atualizada" : "Adicionada", entity: "Meta", name: item.name, detail: `Objetivo ${money(item.target)} · atual ${money(item.current)}` });
+  }
+
+  function recordContribution(form) {
+    const goal = data.goals.find((item) => item.id === form.dataset.id);
+    const amount = parseAmount(getFormValue(form, "amount"));
+    if (!goal || !Number.isFinite(amount) || amount <= 0) return showToast("Informe um valor guardado maior que zero.", true);
+    if (goal.kind === "emergency") {
+      const [sourceType, sourceId] = getFormValue(form, "source").split(":");
+      const source = sourceType === "account" ? data.bankAccounts.find((item) => item.id === sourceId) : data.balances.find((item) => item.id === sourceId);
+      const target = data.balances.find((item) => item.id === "cofrinho");
+      if (!source || !target || Number(source.amount) < amount) return showToast("O saldo de origem não tem esse valor. Atualize os saldos ou escolha outra origem.", true);
+      source.amount = fromCents(toCents(source.amount) - toCents(amount));
+      target.amount = fromCents(toCents(target.amount) + toCents(amount));
+      logInvestment(data.investmentAccounts.find(asset => asset.linkedBalanceId === target.id), "Aporte", toCents(amount), localToday(), goal.name);
+      goal.current = target.amount;
+    } else goal.current = fromCents(toCents(goal.current || 0) + toCents(amount));
+    closeModal(); persist("Valor guardado registrado", { action: "Aporte registrado", entity: "Meta", name: goal.name, detail: money(amount) });
+  }
+
+  function logInvestment(asset, type, cents, date, description) {
+    if (!asset || !cents) return;
+    (data.investmentHistory ||= []).push({ id: id("mov"), assetId: asset.id, assetName: asset.name, type, date, description, amountCents: cents });
+  }
+
+  function openMovement(assetId) {
+    const choices = data.investmentAccounts.map(asset => ({ value: asset.id, label: asset.name }));
+    if (!choices.length) return;
+    const types = ["Aporte", "Resgate", "Rendimento"].map(label => ({ value: label, label }));
+    const form = selectField("Ativo", "assetId", choices, assetId || choices[0].value, true, "required")
+      + selectField("Movimentação", "kind", types, "Aporte")
+      + field("Data", "date", localToday(), { type: "date", required: true })
+      + field("Descrição", "description", "", { full: true, placeholder: "Ex.: Aporte mensal", required: true })
+      + field("Valor", "amount", "", { full: true, placeholder: "0,00", required: true, hint: "Para rendimento negativo, inclua o sinal de menos." });
+    modalFrame("Registrar movimentação", "O valor será aplicado ao saldo do ativo.", form, "investment-movement");
+  }
+
+  function recordMovement(form) {
+    const asset = data.investmentAccounts.find(entry => entry.id === getFormValue(form, "assetId"));
+    const date = getFormValue(form, "date");
+    const description = getFormValue(form, "description").trim();
+    const type = getFormValue(form, "kind");
+    const amount = parseAmount(getFormValue(form, "amount"));
+    if (!asset || !validISODate(date) || date > localToday() || !description || !Number.isFinite(amount) || !amount || (type !== "Rendimento" && amount < 0)) return showToast("Confira o valor, a descrição e a data da movimentação até hoje.", true);
+    const cents = toCents(amount) * (type === "Resgate" ? -1 : 1);
+    const balance = data.balances.find(entry => entry.id === asset.linkedBalanceId);
+    const after = toCents(investmentValue(asset)) + cents;
+    if (after < 0 || (asset.linkedBalanceId && !balance)) return showToast("Confira o saldo disponível no ativo.", true);
+    asset.currentValue = fromCents(after);
+    if (balance) balance.amount = asset.currentValue;
+    logInvestment(asset, type, cents, date, description);
+    closeModal();
+    persist("Movimentação registrada", { action: type, entity: "Investimento", name: asset.name, detail: description });
+  }
+
+  function recordInvestment(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.investmentAccounts.find((item) => item.id === recordId) : null;
+    const name = getFormValue(form, "name").trim();
+    const currentValue = parseAmount(getFormValue(form, "currentValue"));
+    const rateText = getFormValue(form, "returnRate").trim();
+    const returnRate = rateText ? parseAmount(rateText) : null;
+    if (!name || !Number.isFinite(currentValue) || currentValue < 0 || (rateText && (!Number.isFinite(returnRate) || returnRate < 0))) return showToast("Confira o nome, o valor atual e a taxa informada.", true);
+    const institutionId = getFormValue(form, "institutionId");
+    const item = { id: old?.id || id("asset"), name, type: getFormValue(form, "type"), institutionId, institution: institutionId ? bankName(institutionId) : "", currentValue, linkedBalanceId: old?.linkedBalanceId || "", returnRate, note: getFormValue(form, "note").trim() };
+    logInvestment(item, old ? "Ajuste" : "Saldo inicial", toCents(currentValue) - (old ? toCents(investmentValue(old)) : 0), localToday(), old ? "Atualização do saldo" : "Cadastro do ativo");
+    if (item.linkedBalanceId) data.balances = data.balances.map((balance) => balance.id === item.linkedBalanceId ? { ...balance, amount: currentValue } : balance);
+    if (old) data.investmentAccounts = data.investmentAccounts.map((asset) => asset.id === old.id ? item : asset);
+    else data.investmentAccounts.push(item);
+    closeModal(); persist(old ? "Ativo atualizado" : "Ativo adicionado", { action: old ? "Atualizado" : "Adicionado", entity: "Investimento", name: item.name, detail: `${money(item.currentValue)} · ${item.institution || "Sem instituição"}` });
+  }
+
+  function recordBank(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.banks.find((item) => item.id === recordId) : null;
+    const name = getFormValue(form, "name").trim();
+    if (!name) return showToast("Informe o nome do banco ou instituição.", true);
+    if (data.banks.some((bank) => bank.id !== old?.id && bankKey(bank.name) === bankKey(name))) return showToast("Essa instituição já está cadastrada.", true);
+    const item = { id: old?.id || id("bank"), name };
+    data.banks = old ? data.banks.map((bank) => bank.id === old.id ? item : bank) : [...data.banks, item];
+    if (old && old.name !== name) {
+      data.creditLimits.forEach((card) => { if (card.bankId === item.id) card.name = name; });
+      data.transactions.forEach((entry) => { if (entry.bankId === item.id) entry.account = name; });
+      data.payments.forEach((entry) => { if (entry.bankId === item.id) entry.account = name; });
+      data.installments.forEach((entry) => { if (entry.bankId === item.id) entry.account = name; });
+      data.investmentAccounts.forEach((entry) => { if (entry.institutionId === item.id) entry.institution = name; });
+    }
+    closeModal(); persist(old ? "Instituição atualizada" : "Instituição cadastrada", { action: old ? "Renomeado" : "Adicionado", entity: "Banco ou instituição", name: item.name, detail: old && old.name !== name ? `Nome anterior: ${old.name}` : "" });
+  }
+
+  function recordBankAccount(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.bankAccounts.find((item) => item.id === recordId) : null;
+    const bankId = getFormValue(form, "bankId");
+    const name = getFormValue(form, "name").trim();
+    const amount = parseAmount(getFormValue(form, "amount"));
+    const isPrimary = getFormValue(form, "isPrimary") === "true";
+    const cardName = getFormValue(form, "cardName").trim();
+    const cardTotalText = getFormValue(form, "cardTotal").trim();
+    const cardUsedText = getFormValue(form, "cardUsed").trim();
+    const cardClosingDate = getFormValue(form, "cardClosingDate");
+    const cardDueDate = getFormValue(form, "cardDueDate");
+    const addCard = Boolean(cardName || cardTotalText || cardUsedText || cardClosingDate || cardDueDate);
+    const cardTotal = cardTotalText ? parseAmount(cardTotalText) : NaN;
+    const cardUsed = cardUsedText ? parseAmount(cardUsedText) : NaN;
+    if (!bankById(bankId) || !name || !Number.isFinite(amount) || amount < 0) return showToast("Escolha um banco e confira o nome e saldo da conta.", true);
+    if (addCard && (!cardName || !Number.isFinite(cardTotal) || !Number.isFinite(cardUsed) || cardTotal < 0 || cardUsed < 0)) return showToast("Para incluir o cartão, informe o nome, o limite total e o valor utilizado.", true);
+    if (addCard && Boolean(cardClosingDate) !== Boolean(cardDueDate)) return showToast("Informe fechamento e vencimento juntos, ou deixe as duas datas para definir depois.", true);
+    if (addCard && cardClosingDate && cardDueDate && cardDueDate < cardClosingDate) return showToast("O vencimento da fatura deve ser no mesmo dia ou depois do fechamento.", true);
+    if (addCard && data.creditLimits.some((card) => card.bankId === bankId && card.cardName.toLocaleLowerCase("pt-BR") === cardName.toLocaleLowerCase("pt-BR"))) return showToast("Esse nome de cartão já existe neste banco.", true);
+    if (data.bankAccounts.some((account) => account.id !== old?.id && account.bankId === bankId && account.name.toLocaleLowerCase("pt-BR") === name.toLocaleLowerCase("pt-BR"))) return showToast("Essa conta já existe neste banco.", true);
+    const accountId = old?.id || id("account");
+    const makePrimary = isPrimary || !data.primaryBankAccountId;
+    const item = { id: accountId, bankId, name, type: getFormValue(form, "type") || "checking", amount, isPrimary: makePrimary };
+    data.bankAccounts = old ? data.bankAccounts.map((account) => account.id === old.id ? item : { ...account, isPrimary: makePrimary ? false : account.isPrimary }) : [...data.bankAccounts.map((account) => ({ ...account, isPrimary: makePrimary ? false : account.isPrimary })), item];
+    if (makePrimary) data.primaryBankAccountId = accountId;
+    else if (data.primaryBankAccountId === accountId) {
+      data.primaryBankAccountId = data.bankAccounts.find((account) => account.id !== accountId)?.id || "";
+      data.bankAccounts = data.bankAccounts.map((account) => ({ ...account, isPrimary: account.id === data.primaryBankAccountId }));
+    }
+    if (addCard) {
+      const bank = bankById(bankId);
+      const newCard = { id: id("card"), bankId, name: bank.name, cardName, total: cardTotal, used: cardUsed, manualUsedBase: cardUsed, available: fromCents(toCents(cardTotal) - toCents(cardUsed)), closingDate: cardClosingDate, dueDate: cardDueDate };
+      data.creditLimits.push(newCard);
+    }
+    closeModal(); persist(addCard ? "Conta e cartão adicionados" : old ? "Conta bancária atualizada" : "Conta bancária adicionada", { action: old ? "Atualizada" : "Adicionada", entity: addCard ? "Conta e cartão" : "Conta bancária", name: `${bankName(bankId)} · ${name}${addCard ? ` · ${cardName}` : ""}`, detail: `Saldo ${money(amount)}${addCard ? ` · limite ${money(cardTotal)} · fechamento ${cardClosingDate ? dateText(cardClosingDate) : "não definido"} · vencimento ${cardDueDate ? dateText(cardDueDate) : "não definido"}` : ""}` });
+  }
+
+  function recordCard(form) {
+    const recordId = form.dataset.id;
+    const old = recordId ? data.creditLimits.find((item) => item.id === recordId) : null;
+    const bankId = getFormValue(form, "bankId");
+    const cardName = getFormValue(form, "cardName").trim();
+    const total = parseAmount(getFormValue(form, "total"));
+    const used = parseAmount(getFormValue(form, "used"));
+    const closingDate = getFormValue(form, "closingDate");
+    const dueDate = getFormValue(form, "dueDate");
+    const bank = bankById(bankId);
+    if (!bank || !cardName || !Number.isFinite(total) || !Number.isFinite(used) || total < 0 || used < 0) return showToast("Escolha um banco e informe limites válidos.", true);
+    if (Boolean(closingDate) !== Boolean(dueDate)) return showToast("Informe fechamento e vencimento juntos, ou deixe as duas datas em branco.", true);
+    if (closingDate && dueDate && dueDate < closingDate) return showToast("O vencimento da fatura deve ser no mesmo dia ou depois do fechamento.", true);
+    if (data.creditLimits.some((card) => card.id !== old?.id && card.bankId === bankId && card.cardName.toLocaleLowerCase("pt-BR") === cardName.toLocaleLowerCase("pt-BR"))) return showToast("Esse nome de cartão já existe neste banco.", true);
+    const item = { ...old, id: old?.id || id("card"), bankId, name: bank.name, cardName, total, used, manualUsedBase: fromCents(toCents(used) - toCents(pendingCardUsage(old?.id || ""))), available: fromCents(toCents(total) - toCents(used)), closingDate, dueDate };
+    data.creditLimits = old ? data.creditLimits.map((card) => card.id === old.id ? item : card) : [...data.creditLimits, item];
+    const reconciled = reconcileCardInvoices(item.id);
+    const message = reconciled ? `${reconciled} compra(s) vinculada(s) à(s) fatura(s) atualizada(s)` : old ? "Cartão atualizado" : "Cartão cadastrado";
+    closeModal(); persist(message, { action: old ? "Atualizado" : "Adicionado", entity: "Cartão", name: `${bank.name} · ${cardName}`, detail: `Limite ${money(total)} · usado ${money(used)} · fechamento ${closingDate ? dateText(closingDate) : "não definido"} · vencimento ${dueDate ? dateText(dueDate) : "não definido"}${reconciled ? ` · ${reconciled} compra(s) atualizada(s) na fatura` : ""}` });
+  }
+
+  function requireFormFields(form, names, message = "Preencha este campo para continuar.") {
+    for (const name of names) {
+      const control = form.elements.namedItem(name);
+      if (!control) continue;
+      if (!String(getFormValue(form, name)).trim()) {
+        control.setCustomValidity(message);
+        control.reportValidity();
+        control.focus();
+        showToast(message, true);
+        return false;
+      }
+      control.setCustomValidity("");
+    }
+    return true;
+  }
+
+  function validateOnboardingForm(form, type) {
+    if (type === "onboarding-step-2") {
+      const primaryFields = ["primaryBankId", "primaryAccountName", "primaryAccountAmount"];
+      if (!requireFormFields(form, primaryFields, "Informe o banco, o nome e o saldo da conta principal.")) return false;
+      if (onboardingValues.extraBalances === "yes") {
+        const count = Math.max(1, Number(onboardingValues.extraAccountCount || 1));
+        for (let index = 0; index < count; index += 1) {
+          const names = [`extraAccountBank${index}`, `extraAccountName${index}`, `extraAccountAmount${index}`];
+          if (names.some((name) => String(form.elements.namedItem(name)?.value || "").trim())
+            && !requireFormFields(form, names, `Complete o banco, o nome e o saldo da conta adicional ${index + 1}.`)) return false;
+        }
+      }
+      return true;
+    }
+    if (type === "onboarding-step-3" && onboardingValues.wantsCards === "yes") {
+      const count = Math.max(1, Number(onboardingValues.cardCount || 1));
+      for (let index = 0; index < count; index += 1) {
+        const names = [`cardBankId${index}`, `cardName${index}`, `cardTotal${index}`, `cardUsed${index}`, `cardClosingDate${index}`, `cardDueDate${index}`];
+        if (!requireFormFields(form, names, `Preencha banco, nome, limites e datas do cartão ${index + 1}.`)) return false;
+      }
+    }
+    return true;
+  }
+
+  function handleSubmit(event) {
+    const form = event.target.closest("form[data-form]");
+    if (!form) return;
+    event.preventDefault();
+    const type = form.dataset.form;
+    if (type.startsWith("onboarding-step-") && !validateOnboardingForm(form, type)) return;
+    if (type === "bank" && !requireFormFields(form, ["name"], "Informe o nome do banco ou instituição.")) return;
+    if (type === "bank-account" && !requireFormFields(form, ["bankId", "name", "amount"], "Escolha o banco e informe o nome e saldo da conta.")) return;
+    if (type === "bank-account") {
+      const cardFields = ["cardName", "cardTotal", "cardUsed", "cardClosingDate", "cardDueDate"];
+      if (cardFields.some((name) => String(form.elements.namedItem(name)?.value || "").trim())
+        && !requireFormFields(form, cardFields, "Para incluir um cartão, preencha nome, limites, fechamento e vencimento.")) return;
+    }
+    if (type === "card" && !requireFormFields(form, ["bankId", "cardName", "total", "used", "closingDate", "dueDate"], "Preencha banco, nome, limites, fechamento e vencimento do cartão.")) return;
+    if (type === "onboarding-step-2") {
+      saveOnboardingFields(form);
+      onboardingStep = 3;
+      renderOnboardingStep();
+      return;
+    }
+    if (type === "onboarding-step-3") {
+      saveOnboardingFields(form);
+      return recordInitialSetup();
+    }
+    if (type === "share") {
+      const item = data.transactions.find(entry => entry.id === form.dataset.id && entry.baseline && entry.type === "expense");
+      const value = getFormValue(form, "share").trim();
+      const amount = parseAmount(value);
+      if (!item || !value || !Number.isFinite(amount) || amount < 0 || toCents(amount) > toCents(item.amount)) {
+        return showToast("Informe um valor entre zero e o total do lançamento.", true);
+      }
+      item.personalAmount = amount;
+      item.natureza = ["Essencial", "Estilo de vida"].includes(getFormValue(form, "natureza")) ? getFormValue(form, "natureza") : "";
+      item.allocation = !amount ? "other" : toCents(amount) === toCents(item.amount) ? "me" : "shared";
+      closeModal();
+      return persist("Parte pessoal atualizada", { action: "Atualizado", entity: "Rateio", name: item.description, detail: money(amount) });
+    }
+    if (type === "transaction") return recordTransaction(form);
+    if (type === "payment") return recordPayment(form);
+    if (type === "recurring") return recordRecurringExpense(form);
+    if (type === "receivable") return recordReceivable(form);
+    if (type === "installment") return recordInstallment(form);
+    if (type === "category") return recordCategory(form);
+    if (type === "budget") return recordBudget(form);
+    if (type === "goal") return recordGoal(form);
+    if (type === "contribution") return recordContribution(form);
+    if (type === "investment-movement") return recordMovement(form);
+    if (type === "investment") return recordInvestment(form);
+    if (type === "bank") return recordBank(form);
+    if (type === "bank-account") return recordBankAccount(form);
+    if (type === "card") return recordCard(form);
+    if (type === "balances") {
+      const defaults = [{ id: "account", name: "Conta sem banco", amount: 0 }, { id: "wallet", name: "Carteira", amount: 0 }, { id: "cofrinho", name: "Cofrinho", amount: 0 }];
+      const currentBalances = [...defaults.map((base) => data.balances.find((item) => item.id === base.id) || base), ...data.balances.filter((item) => !defaults.some((base) => base.id === item.id))];
+      const previousBalances = new Map(currentBalances.map(balance => [balance.id, toCents(balance.amount)]));
+      data.balances = currentBalances.map((item) => {
+        const amount = parseAmount(getFormValue(form, item.id));
+        return { ...item, amount: Number.isFinite(amount) && amount >= 0 ? amount : item.amount };
+      });
+      const cofrinho = data.balances.find((item) => item.id === "cofrinho");
+      if (cofrinho && Number(cofrinho.amount) > 0 && !data.investmentAccounts.some((item) => item.linkedBalanceId === "cofrinho")) {
+        data.investmentAccounts.push({ id: "investment-cofrinho", name: "Cofrinho", type: "Reserva", institution: "", institutionId: "", currentValue: cofrinho.amount, linkedBalanceId: "cofrinho", returnRate: null, note: "Vinculada ao saldo do cofrinho." });
+      }
+      for (const asset of data.investmentAccounts.filter(entry => entry.linkedBalanceId)) {
+        const cents = toCents(investmentValue(asset));
+        logInvestment(asset, "Ajuste", cents - (previousBalances.get(asset.linkedBalanceId) || 0), localToday(), "Atualização do saldo vinculado");
+      }
+      closeModal(); persist("Saldos atualizados", { action: "Atualizados", entity: "Saldos", name: "Conta, carteira e cofrinho", detail: data.balances.map((item) => `${item.name}: ${money(item.amount)}`).join(" · ") }); return;
+    }
+    if (type === "credit") {
+      data.creditLimits = data.creditLimits.map((item, index) => {
+        const total = parseAmount(getFormValue(form, `total-${index}`));
+        const used = parseAmount(getFormValue(form, `used-${index}`));
+        const safeTotal = Number.isFinite(total) && total >= 0 ? total : item.total;
+        const safeUsed = Number.isFinite(used) && used >= 0 ? used : item.used;
+        return { ...item, cardName: getFormValue(form, `cardName-${index}`).trim() || `Cartão ${item.name}`, total: safeTotal, used: safeUsed, manualUsedBase: fromCents(toCents(safeUsed) - toCents(pendingCardUsage(item.id))), available: fromCents(toCents(safeTotal) - toCents(safeUsed)) };
+      });
+      closeModal(); persist("Cartões atualizados", { action: "Atualizados", entity: "Limites de cartões", name: "Cartões cadastrados", detail: data.creditLimits.map((item) => `${item.cardName}: ${money(item.used)} de ${money(item.total)}`).join(" · ") }); return;
+    }
+    if (type === "overdraft") {
+      const limitText = getFormValue(form, "limit").trim();
+      const usedText = getFormValue(form, "used").trim();
+      const limit = limitText ? parseAmount(limitText) : null;
+      const used = usedText ? parseAmount(usedText) : null;
+      if ((limit != null && (!Number.isFinite(limit) || limit < 0)) || (used != null && (!Number.isFinite(used) || used < 0))) return showToast("Informe valores válidos ou deixe os campos em branco.", true);
+      data.overdraft = { limit, used };
+      closeModal(); persist("Cheque especial atualizado", { action: "Atualizado", entity: "Cheque especial", name: "Limite e valor utilizado", detail: `${used == null ? "Uso não informado" : `Usado ${money(used)}`} · ${limit == null ? "limite não informado" : `limite ${money(limit)}`}` });
+    }
+  }
+
+
+  function exportBackup(source = data, prefix = "financas-backup") {
+    const payload = JSON.stringify({ ...source, exportedAt: new Date().toISOString() }, null, 2);
+    downloadText(payload, `${prefix}-${localToday()}.json`, "application/json");
+    showToast("Backup baixado");
+  }
+
+  function downloadText(payload, filename, type) {
+    const blob = new Blob([payload], { type });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
+
+  function importBackup(file) {
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        const required = ["monthlySummary", "transactions", "categories", "people", "monthlyBudgets", "goals", "investmentAccounts", "banks", "bankAccounts", "payments", "receivables", "recurringExpenses", "installments", "balances", "creditLimits", "activityLog"];
+        const isCurrentBackup = parsed?.version === seed.version;
+        if (!validSavedData(parsed) || (isCurrentBackup && required.some((key) => !Array.isArray(parsed[key]))) || (parsed.people != null && !Array.isArray(parsed.people)) || (parsed.primaryBankAccountId != null && typeof parsed.primaryBankAccountId !== "string")) throw new Error("Formato de backup incompatível ou incompleto.");
+        const restoredData = isCurrentBackup ? clone(parsed) : mergeSavedData(parsed);
+        restoredData.investmentHistory ??= [];
+        restoredData.people = Array.isArray(parsed.people) ? clone(parsed.people) : [];
+        delete restoredData.exportedAt;
+        delete restoredData._storageUpdatedAt;
+        await migrateCategoryTree(restoredData, parsed);
+        data = restoredData;
+        const shouldShowOnboarding = !hasFinancialData();
+        resetViewToCurrentMonth();
+        if (hasFinancialData(data)) localResetTimestamp = 0;
+        await persist("Backup restaurado e sincronizado na nuvem");
+        closeModal();
+        if (shouldShowOnboarding) openOnboardingModal();
+      } catch (error) {
+        showToast(error.message || "Não consegui ler esse backup.", true);
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function runAction(action, recordId, optionValue = "") {
+    if (action === "report-download" || action === "report-copy") return exportFinancialReport(action);
+    if (action === "report-select-all" || action === "report-select-none") {
+      for (const input of $$("#financial-report input[name='report-section']")) input.checked = action === "report-select-all";
+      return;
+    }
+    if (action === "onboarding-next") { onboardingStep = 2; renderOnboardingStep(); return; }
+    if (action === "onboarding-choice") {
+      saveOnboardingFields($("#modal-root form[data-form^='onboarding-step']"));
+      onboardingValues[recordId] = optionValue;
+      if (recordId === "extraBalances" && optionValue === "yes") onboardingValues.extraAccountCount = Math.max(1, Number(onboardingValues.extraAccountCount || 1));
+      if (recordId === "wantsCards" && optionValue === "yes") onboardingValues.cardCount = Math.max(1, Number(onboardingValues.cardCount || 1));
+      renderOnboardingStep();
+      return;
+    }
+    if (action === "onboarding-add-account" || action === "onboarding-add-card") {
+      saveOnboardingFields($("#modal-root form[data-form^='onboarding-step']"));
+      const countKey = action === "onboarding-add-account" ? "extraAccountCount" : "cardCount";
+      onboardingValues[countKey] = Math.max(1, Number(onboardingValues[countKey] || 1)) + 1;
+      renderOnboardingStep();
+      return;
+    }
+    if (action === "onboarding-remove-account" || action === "onboarding-remove-card") {
+      saveOnboardingFields($("#modal-root form[data-form^='onboarding-step']"));
+      const isAccount = action === "onboarding-remove-account";
+      const countKey = isAccount ? "extraAccountCount" : "cardCount";
+      const prefix = isAccount ? "extraAccount" : "card";
+      const fields = isAccount ? ["Bank", "Name", "Amount"] : ["BankId", "Name", "Total", "Used", "ClosingDate", "DueDate"];
+      const index = Number(recordId);
+      const count = Math.max(1, Number(onboardingValues[countKey] || 1));
+      if (!Number.isInteger(index) || index < 0 || index >= count) return;
+      for (let target = index; target < count - 1; target += 1) {
+        fields.forEach((fieldName) => { onboardingValues[`${prefix}${fieldName}${target}`] = onboardingValues[`${prefix}${fieldName}${target + 1}`] || ""; });
+      }
+      fields.forEach((fieldName) => { delete onboardingValues[`${prefix}${fieldName}${count - 1}`]; });
+      onboardingValues[countKey] = count - 1;
+      renderOnboardingStep();
+      return;
+    }
+    if (action === "onboarding-back") {
+      saveOnboardingFields($("#modal-root form[data-form^='onboarding-step']"));
+      onboardingStep = Math.max(1, onboardingStep - 1);
+      renderOnboardingStep();
+      return;
+    }
+    if (action === "add-transaction") return openTransactionModal();
+    if (action === "quick-add-income") return openTransactionModal(null, "income");
+    if (action === "quick-add-expense") return openTransactionModal(null, "expense");
+    if (action === "add-payment") return openPaymentModal();
+    if (action === "add-recurring") return openRecurringModal();
+    if (action === "add-receivable") return openReceivableModal();
+    if (action === "add-installment") return openInstallmentModal();
+    if (action === "add-category") return openCategoryModal();
+    if (action === "add-budget") return openBudgetModal();
+    if (action === "add-goal") return openGoalModal();
+    if (action === "add-emergency-goal") return openGoalModal(emergencyGoal(), "emergency");
+    if (action === "mini-invoice") return openMiniInvoice(recordId);
+    if (action === "investment-movement") return openMovement(recordId);
+    if (action === "add-investment") return openInvestmentModal();
+    if (action === "add-bank") return openBankModal();
+    if (action === "add-bank-account") return openBankAccountModal();
+    if (action === "add-card") return openCardModal();
+    if (action === "edit-balances") return openBalancesModal();
+    if (action === "edit-credit") return openCreditModal();
+    if (action === "edit-overdraft") return openOverdraftModal();
+    if (action === "set-theme") {
+      if (!["light", "dark", "system"].includes(optionValue)) return;
+      data.theme = optionValue;
+      if (!hasFinancialData()) onboardingValues.theme = optionValue;
+      applyTheme();
+      if (!hasFinancialData()) updateThemeButtons($("[data-onboarding-content]", $("#modal-root")), optionValue);
+      persist(hasFinancialData() ? `Tema ${optionValue === "system" ? "do sistema" : optionValue === "dark" ? "escuro" : "claro"} ativado` : "");
+      return;
+    }
+    if (action === "set-interface-size") {
+      if (!["standard", "enlarged", "large"].includes(optionValue)) return;
+      data.interfaceSize = optionValue;
+      persist("Tamanho da interface atualizado");
+      return;
+    }
+    if (action === "set-primary-account") {
+      const primary = data.bankAccounts.find((account) => account.id === recordId);
+      if (!primary) return;
+      data.primaryBankAccountId = recordId;
+      data.bankAccounts = data.bankAccounts.map((account) => ({ ...account, isPrimary: account.id === recordId }));
+      persist("Conta principal atualizada", { action: "Definida como principal", entity: "Conta bancária", name: `${bankName(primary.bankId)} · ${primary.name}`, detail: money(primary.amount) }); return;
+    }
+    if (action === "move-card-up" || action === "move-card-down") {
+      const index = data.creditLimits.findIndex((card) => card.id === recordId);
+      const target = index + (action === "move-card-up" ? -1 : 1);
+      if (index < 0 || target < 0 || target >= data.creditLimits.length) return;
+      [data.creditLimits[index], data.creditLimits[target]] = [data.creditLimits[target], data.creditLimits[index]];
+      const card = data.creditLimits[target];
+      persist("Ordem dos cartões atualizada", { action: "Reordenado", entity: "Cartão", name: card.cardName || bankName(card.bankId), detail: `Posição ${target + 1}${target === 0 ? " · Cartão Principal" : ""}` });
+      return;
+    }
+    if (action === "toggle-card-table") { view.showCardTable = !view.showCardTable; render(); return; }
+    if (action === "contribute-goal") {
+      const goal = data.goals.find((item) => item.id === recordId);
+      if (goal) openContributionModal(goal);
+      return;
+    }
+
+    if (action === "export-backup") return exportBackup();
+    if (action === "import-backup") return $("#backup-file").click();
+    if (action === "start-delete-confirmation") return openDeleteWordModal();
+    if (action === "continue-delete-confirmation") {
+      if ($("#danger-delete-word")?.value !== "APAGAR") return showToast("Digite APAGAR exatamente para continuar.", true);
+      return openDeleteConfirmationModal();
+    }
+    if (action === "confirm-delete-all") {
+      const button = $("[data-action='confirm-delete-all']", $("#modal-root"));
+      if (button) button.disabled = true;
+      resetFinancialData().finally(() => { if (button?.isConnected) button.disabled = false; });
+      return;
+    }
+    if (action === "close-modal") return closeModal();
+    if (action === "mascot-next") { view.mascotMessage += 1; render(); return; }
+    if (action === "clear-selection") { view.selectedTransactions = []; view.bulkCategory = ""; render(); return; }
+    if (action === "select-uncategorized") {
+      view.expenseCategory = "uncategorized";
+      view.expenseBank = "todos";
+      view.expenseKind = "todos";
+      view.selectedTransactions = transactionsIn(view.expenseMonth).filter((item) => item.type === "expense" && (item.category || "uncategorized") === "uncategorized").map((item) => item.id);
+      render(); return;
+    }
+    if (action === "apply-category") {
+      const categoryId = $("#bulk-category")?.value;
+      const visibleIds = [...$$("[data-transaction-check]:checked", $("#main-content"))].map((input) => input.value);
+      if (!categoryId || !visibleIds.length) return showToast("Escolha uma categoria e selecione lançamentos.", true);
+      let updated = 0;
+      for (const item of data.transactions) {
+        if (!visibleIds.includes(item.id) || item.type !== "expense") continue;
+        if (item.baseline && item.originalCategory == null) item.originalCategory = item.category || "uncategorized";
+        item.category = categoryId;
+        updated += 1;
+      }
+      view.selectedTransactions = []; view.bulkCategory = "";
+      if (!updated) return showToast("Selecione ao menos uma despesa.", true);
+      persist(`${updated} categoria(s) atualizada(s)`, { action: "Classificados", entity: "Lançamentos", name: `${updated} despesa(s)`, detail: `Categoria: ${categoryById(categoryId).name}` }); return;
+    }
+
+    if (action === "edit-investment") return openInvestmentModal(data.investmentAccounts.find((item) => item.id === recordId));
+    if (action === "delete-investment") {
+      const item = data.investmentAccounts.find((asset) => asset.id === recordId);
+      if (!item || !window.confirm(`Remover “${item.name}” da carteira acompanhada?`)) return;
+      data.investmentAccounts = data.investmentAccounts.filter((asset) => asset.id !== recordId); persist("Ativo removido", { action: "Excluído", entity: "Investimento", name: item.name, detail: money(item.currentValue) }); return;
+    }
+    if (action === "edit-bank") return openBankModal(data.banks.find((item) => item.id === recordId));
+    if (action === "delete-bank") {
+      const bank = bankById(recordId);
+      if (!bank) return;
+      const inUse = data.bankAccounts.some((item) => item.bankId === recordId)
+        || data.creditLimits.some((item) => item.bankId === recordId)
+        || data.investmentAccounts.some((item) => item.institutionId === recordId)
+        || data.transactions.some((item) => item.bankId === recordId)
+        || data.payments.some((item) => item.bankId === recordId)
+        || data.installments.some((item) => item.bankId === recordId)
+        || data.recurringExpenses.some((item) => item.bankId === recordId);
+      if (inUse) return showToast("Este banco está vinculado a contas, cartões ou registros. Atualize os vínculos antes de removê-lo.", true);
+      if (!window.confirm(`Excluir o banco ${bank.name}?`)) return;
+      data.banks = data.banks.filter((item) => item.id !== recordId); persist("Banco removido", { action: "Excluído", entity: "Banco ou instituição", name: bank.name, detail: "Cadastro removido" }); return;
+    }
+    if (action === "edit-bank-account") return openBankAccountModal(data.bankAccounts.find((item) => item.id === recordId));
+    if (action === "delete-bank-account") {
+      const account = data.bankAccounts.find((item) => item.id === recordId);
+      if (!account || !window.confirm(`Excluir ${account.name} de ${bankName(account.bankId)}?`)) return;
+      const inUse = data.transactions.some((item) => item.bankAccountId === recordId) || data.payments.some((item) => item.bankAccountId === recordId) || data.recurringExpenses.some((item) => item.bankAccountId === recordId);
+      if (inUse) return showToast("Há lançamentos ou pagamentos vinculados a esta conta. Atualize os vínculos antes de removê-la.", true);
+      data.bankAccounts = data.bankAccounts.filter((item) => item.id !== recordId);
+      if (data.primaryBankAccountId === recordId) data.primaryBankAccountId = data.bankAccounts[0]?.id || "";
+      data.bankAccounts = data.bankAccounts.map((item) => ({ ...item, isPrimary: item.id === data.primaryBankAccountId }));
+      persist("Conta bancária removida", { action: "Excluída", entity: "Conta bancária", name: `${bankName(account.bankId)} · ${account.name}`, detail: `Saldo ${money(account.amount)}` }); return;
+    }
+    if (action === "edit-card") return openCardModal(data.creditLimits.find((item) => item.id === recordId));
+    if (action === "delete-card") {
+      const card = data.creditLimits.find((item) => item.id === recordId);
+      if (!card || !window.confirm(`Excluir ${card.cardName} de ${bankName(card.bankId, card.name)}?`)) return;
+      const inUse = data.transactions.some((item) => item.cardId === recordId) || data.payments.some((item) => item.cardId === recordId) || data.installments.some((item) => item.cardId === recordId) || data.recurringExpenses.some((item) => item.cardId === recordId);
+      if (inUse) return showToast("Há registros vinculados a este cartão. Atualize os vínculos antes de removê-lo.", true);
+      data.creditLimits = data.creditLimits.filter((item) => item.id !== recordId); persist("Cartão removido", { action: "Excluído", entity: "Cartão", name: `${bankName(card.bankId, card.name)} · ${card.cardName}`, detail: `Limite ${money(card.total)} · usado ${money(card.used)}` }); return;
+    }
+    if (action === "edit-budget") return openBudgetModal(data.monthlyBudgets.find((item) => item.id === recordId));
+    if (action === "delete-budget") {
+      const item = data.monthlyBudgets.find((budget) => budget.id === recordId);
+      if (!item) return;
+      data.monthlyBudgets = data.monthlyBudgets.filter((budget) => budget.id !== recordId); persist("Limite removido", { action: "Excluído", entity: "Limite mensal", name: `${categoryById(item.categoryId).name} · ${monthText(item.period, true)}`, detail: money(item.limit) }); return;
+    }
+    if (action === "edit-goal") return openGoalModal(data.goals.find((item) => item.id === recordId));
+    if (action === "delete-goal") {
+      const item = data.goals.find((goal) => goal.id === recordId);
+      if (!item || !window.confirm(`Excluir a meta “${item.name}”?`)) return;
+      data.goals = data.goals.filter((goal) => goal.id !== recordId); persist("Meta removida", { action: "Excluída", entity: "Meta", name: item.name, detail: `Objetivo ${money(item.target)} · atual ${money(item.current)}` }); return;
+    }
+
+    if (action === "edit-share") {
+      const item = data.transactions.find(entry => entry.id === recordId && entry.baseline && entry.type === "expense");
+      if (!item) return;
+      const current = isEstimatedShare(item) ? "" : analyticsExpenseAmount(item).toFixed(2).replace(".", ",");
+      const input = field("Minha parte (R$)", "share", current, { required: true, full: true, extra: 'inputmode="decimal"',
+        hint: "Use zero para gastos de terceiros. O ajuste vale para a análise, sem alterar a fatura, os reembolsos ou o resumo importado." });
+      return modalFrame("Minha parte", item.description + " · " + money(item.amount), input + natureSelect(item.natureza), "share", item.id);
+    }
+    if (action === "edit-transaction") return openTransactionModal(data.transactions.find((item) => item.id === recordId));
+    if (action === "delete-transaction") {
+      const item = data.transactions.find((transaction) => transaction.id === recordId);
+      if (!item || !window.confirm(`Excluir o lançamento “${item.description}”?`)) return;
+      if (item.recurringId) {
+        const recurring = data.recurringExpenses.find((entry) => entry.id === item.recurringId);
+        if (recurring) recurring.skippedPeriods = [...new Set([...(recurring.skippedPeriods || []), item.recurringPeriod])];
+      }
+      if (item.cardUsageAppliedAmount != null) unlinkCardPurchaseFromInvoice(item);
+      data.transactions = data.transactions.filter((transaction) => transaction.id !== recordId);
+      if (item.cardUsageAppliedAmount != null) syncCardUsage(item.cardUsageAppliedCardId);
+      if (item.linkedReceivableId) data.receivables = data.receivables.filter((receipt) => receipt.id !== item.linkedReceivableId || receipt.paid);
+      persist("Lançamento excluído", { action: "Excluído", entity: item.type === "income" ? "Receita" : "Lançamento", name: item.description, detail: `${money(item.amount)} · ${item.account || "Sem conta"}${item.invoiceDueDate ? ` · fatura ${dateText(item.invoiceDueDate)}` : ""}` }); return;
+    }
+    if (action === "edit-payment") {
+      const item = data.payments.find((payment) => payment.id === recordId);
+      if (item?.autoCardInvoice) return showToast("Esta fatura acompanha as compras do cartão; edite os lançamentos ou as datas do cartão.", true);
+      return openPaymentModal(item);
+    }
+    if (action === "edit-recurring") return openRecurringModal(data.recurringExpenses.find((item) => item.id === recordId));
+    if (action === "toggle-recurring") {
+      const item = data.recurringExpenses.find((entry) => entry.id === recordId);
+      if (!item) return;
+      item.active = item.active === false;
+      const generated = item.active ? generateDueRecurringExpenses() : 0;
+      persist(generated ? `Recorrência ativada · ${generated} cobrança(s) lançada(s)` : item.active ? "Recorrência ativada" : "Recorrência pausada", { action: item.active ? "Ativada" : "Pausada", entity: "Recorrência", name: item.name, detail: generated ? `${generated} cobrança(s) efetivada(s) no período ${periodOf(localToday())}` : "" });
+      return;
+    }
+    if (action === "delete-recurring") {
+      const item = data.recurringExpenses.find((entry) => entry.id === recordId);
+      if (!item || !window.confirm(`Excluir a recorrência “${item.name}”?`)) return;
+      data.recurringExpenses = data.recurringExpenses.filter((entry) => entry.id !== recordId);
+      persist("Recorrência excluída", { action: "Excluída", entity: "Recorrência", name: item.name });
+      return;
+    }
+    if (action === "delete-payment") {
+      const item = data.payments.find((payment) => payment.id === recordId);
+      if (item?.autoCardInvoice && item.autoCardTransactions?.length) return showToast("Esta fatura está ligada às compras registradas. Exclua ou edite as compras vinculadas para removê-la.", true);
+      if (!item || !window.confirm(`Excluir “${item.name}” da lista de pagamentos?`)) return;
+      data.payments = data.payments.filter((payment) => payment.id !== recordId); persist("Pagamento removido", { action: "Excluído", entity: "Pagamento", name: item.name, detail: `${money(item.amount)} · vencimento ${dateText(item.dueDate)}` }); return;
+    }
+    if (action === "toggle-payment") {
+      const item = data.payments.find((payment) => payment.id === recordId);
+      if (item) item.paid = !item.paid;
+      if (!item) return;
+      if (item.cardId) syncCardUsage(item.cardId);
+      persist(item.paid ? "Pagamento marcado como pago" : "Pagamento reaberto", { action: item.paid ? "Marcado como pago" : "Reaberto", entity: "Pagamento", name: item.name, detail: `${money(item.amount)} · vencimento ${dateText(item.dueDate)}` }); return;
+    }
+    if (action === "edit-receivable") return openReceivableModal(data.receivables.find((item) => item.id === recordId));
+    if (action === "delete-receivable") {
+      const item = data.receivables.find((receipt) => receipt.id === recordId);
+      if (!item || !window.confirm(`Excluir o valor de ${money(item.amount)} de ${item.person}?`)) return;
+      data.receivables = data.receivables.filter((receipt) => receipt.id !== recordId); persist("Valor removido", { action: "Excluído", entity: "Valor a receber", name: item.description, detail: `${money(item.amount)} · ${item.person}` }); return;
+    }
+    if (action === "toggle-receivable") {
+      const item = data.receivables.find((receipt) => receipt.id === recordId);
+      if (item) item.paid = !item.paid;
+      if (!item) return;
+      persist(item.paid ? "Reembolso marcado como recebido" : "Reembolso reaberto", { action: item.paid ? "Marcado como recebido" : "Reaberto", entity: "Valor a receber", name: item.description, detail: `${money(item.amount)} · ${item.person}` }); return;
+    }
+    if (action === "edit-installment") return openInstallmentModal(data.installments.find((item) => item.id === recordId));
+    if (action === "delete-installment") {
+      const item = data.installments.find((plan) => plan.id === recordId);
+      if (!item || !window.confirm(`Excluir o parcelamento “${item.name}”?`)) return;
+      data.installments = data.installments.filter((plan) => plan.id !== recordId); persist("Parcelamento removido", { action: "Excluído", entity: "Parcelamento", name: item.name, detail: `${item.remainingCount} parcelas · saldo ${money(item.remainingAmount)}` }); return;
+    }
+    if (action === "pay-installment") {
+      const item = data.installments.find((plan) => plan.id === recordId);
+      if (!item || !item.remainingCount) return;
+      item.remainingCount -= 1;
+      item.remainingAmount = fromCents(Math.max(0, toCents(item.remainingAmount) - toCents(item.monthlyAmount)));
+      if (item.remainingCount > 0) item.firstDueMonth = addMonths(item.firstDueMonth, 1);
+      else item.remainingAmount = 0;
+      persist(`Parcela de ${item.name} registrada como paga`, { action: "Parcela paga", entity: "Parcelamento", name: item.name, detail: `${item.remainingCount} restantes · saldo ${money(item.remainingAmount)}` }); return;
+    }
+  }
+
+  const onDocClick = (event) => {
+    if (!appReady) return;
+    const periodStep = event.target.closest("[data-period-step]");
+    if (periodStep) {
+      const overview = periodStep.dataset.periodTarget === "overview";
+      const periods = overview ? periodsAvailable() : invoiceHistoryPeriods();
+      const property = overview ? "month" : "invoiceHistoryMonth";
+      const index = periods.indexOf(view[property]);
+      const next = Math.max(0, Math.min(periods.length - 1, index + Number(periodStep.dataset.periodStep)));
+      if (periods[next]) { view[property] = periods[next]; render(); }
+      return;
+    }
+    const nav = event.target.closest("[data-page]");
+    if (nav) {
+      event.preventDefault();
+      changePage(nav.dataset.page, nav.dataset.tab);
+      return;
+    }
+    const tab = event.target.closest("[data-tab]");
+    if (tab) {
+      view.commitmentTab = tab.dataset.tab;
+      render();
+      return;
+    }
+    const receivableFilter = event.target.closest("[data-receivable-filter]");
+    if (receivableFilter) {
+      view.receivableFilter = receivableFilter.dataset.receivableFilter;
+      render();
+      return;
+    }
+    const action = event.target.closest("[data-action]");
+    if (action) {
+      runAction(action.dataset.action, action.dataset.id || action.dataset.choiceName || action.dataset.index, action.dataset.choiceValue || action.dataset.themeChoice || action.dataset.size || "");
+      return;
+    }
+  };
+
+  document.addEventListener("click", onDocClick, { signal });
+  const onDocChange = (event) => {
+    if (!appReady) return;
+    if (event.target.id === "report-period") $("#report-dates").classList.toggle("hidden", event.target.value !== "custom");
+    if (event.target.id === "overview-month") { view.month = event.target.value; render(); }
+    if (event.target.id === "expense-month") { view.expenseMonth = event.target.value; view.selectedTransactions = []; render(); }
+    if (event.target.id === "expense-group") { view.expenseGroup = event.target.value; view.selectedTransactions = []; render(); }
+    if (event.target.id === "expense-category") { view.expenseCategory = event.target.value; view.selectedTransactions = []; render(); }
+    if (event.target.id === "expense-bank") { view.expenseBank = event.target.value; view.selectedTransactions = []; render(); }
+    if (event.target.id === "expense-kind") { view.expenseKind = event.target.value; view.selectedTransactions = []; render(); }
+    if (event.target.id === "card-filter") { view.cardFilter = event.target.value; render(); }
+    if (event.target.id === "commitment-month") { view.commitmentMonth = event.target.value; render(); }
+    if (event.target.id === "invoice-history-month") { view.invoiceHistoryMonth = event.target.value; render(); }
+    if (event.target.id === "plan-month") { view.planMonth = event.target.value; render(); }
+    if (event.target.id === "purchase-installments") {
+      view.purchaseInstallments = event.target.value;
+      const budgets = data.monthlyBudgets.filter((item) => item.period === view.planMonth);
+      const spent = budgetSpend(view.planMonth, budgets);
+      const target = $("#purchase-result");
+      if (target) target.innerHTML = purchaseSimulationMarkup(view.planMonth, spent, budgetTotalFor(view.planMonth));
+    }
+    if (event.target.id === "bulk-category") { view.bulkCategory = event.target.value; }
+    if (event.target.matches("[data-transaction-category]")) {
+      const item = data.transactions.find((transaction) => transaction.id === event.target.dataset.id);
+      if (!item) return;
+      if (item.baseline && item.originalCategory == null) item.originalCategory = item.category || "uncategorized";
+      item.category = event.target.value;
+      persist("Categoria atualizada", { action: "Classificado", entity: "Lançamento", name: item.description, detail: `Categoria: ${categoryLabel(item.category)}` });
+    }
+    if (event.target.matches("[data-transaction-kind]")) {
+      const item = data.transactions.find((transaction) => transaction.id === event.target.dataset.id);
+      if (!item) return;
+      item.transactionKind = transactionKind(event.target.value);
+      persist("Tipo do lançamento atualizado", { action: "Tipo alterado", entity: "Lançamento", name: item.description, detail: `Tipo: ${event.target.selectedOptions[0]?.textContent || item.transactionKind}` });
+    }
+    if (event.target.matches("[data-transaction-check]")) {
+      const selected = new Set(view.selectedTransactions);
+      if (event.target.checked) selected.add(event.target.value); else selected.delete(event.target.value);
+      view.selectedTransactions = [...selected];
+      render();
+    }
+    if (event.target.id === "backup-file" && event.target.files?.[0]) { importBackup(event.target.files[0]); event.target.value = ""; }
+  };
+
+  document.addEventListener("change", onDocChange, { signal });
+  const onDocInput = (event) => {
+    if (event.target.id === "danger-delete-word") {
+      const button = $("[data-action='continue-delete-confirmation']");
+      if (button) button.disabled = event.target.value !== "APAGAR";
+    }
+    if (event.target.id === "expense-search") {
+      const cursor = event.target.selectionStart;
+      view.expenseSearch = event.target.value;
+      view.selectedTransactions = [];
+      const main = $("#main-content");
+      const scroll = main.scrollTop;
+      main.innerHTML = renderExpenses();
+      const input = $("#expense-search");
+      input.focus(); input.setSelectionRange(cursor, cursor); main.scrollTop = scroll;
+    }
+    if (event.target.id === "purchase-amount") {
+      view.purchaseAmount = event.target.value;
+      const budgets = data.monthlyBudgets.filter((item) => item.period === view.planMonth);
+      const spent = budgetSpend(view.planMonth, budgets);
+      const target = $("#purchase-result");
+      if (target) target.innerHTML = purchaseSimulationMarkup(view.planMonth, spent, budgetTotalFor(view.planMonth));
+    }
+  };
+
+  document.addEventListener("input", onDocInput, { signal });
+  const modalRoot = $("#modal-root");
+  if (modalRoot) modalRoot.addEventListener("submit", handleSubmit, { signal });
+  const menuToggle = $("#menu-toggle");
+  if (menuToggle) menuToggle.addEventListener("click", () => $("#sidebar")?.classList.toggle("open"), { signal });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") $("#sidebar")?.classList.remove("open");
+  }, { signal });
+
+  void initializeApp();
+
+  return () => {
+    disposed = true;
+    clearTimeout(toastTimer);
+    lifecycle.abort();
+    systemThemeQuery?.removeEventListener?.("change", onSystemThemeChange);
+    if (typeof unsubscribeRemote === "function") {
+      unsubscribeRemote();
+      unsubscribeRemote = null;
+    }
+  };
+}
