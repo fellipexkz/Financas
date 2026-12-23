@@ -1426,19 +1426,24 @@ td strong { color: #30423e; font-weight: 660; }
   flex: 1;
   display: grid;
   gap: 2px;
+  align-content: center;
 }
 .sidebar-account-copy strong {
+  margin: 0;
   overflow: hidden;
   color: #f4fbf8;
   font-size: 0.72rem;
   font-weight: 660;
+  line-height: 1.08;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .sidebar-account-copy small {
+  margin: 0;
   overflow: hidden;
   color: #9dbcb4;
   font-size: 0.62rem;
+  line-height: 1.15;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2141,6 +2146,21 @@ td {
   font-size: 18px;
   width: 18px;
   height: 18px;
+}
+
+/* Keep the text line box and icon box centered inside every action. */
+:is(.button, .tab-button, .card-link, .local-mode-banner-btn, .auth-guest-button, .theme-option) {
+  align-items: center;
+  line-height: 1.25;
+}
+:is(.button, .tab-button, .card-link, .local-mode-banner-btn, .auth-guest-button, .theme-option) > span:not(.material-symbols-outlined):not(.nav-count) {
+  line-height: inherit;
+}
+:is(.button, .tab-button, .card-link, .local-mode-banner-btn, .auth-guest-button, .theme-option) > .material-symbols-outlined {
+  display: inline-block;
+  flex: 0 0 auto;
+  line-height: 1;
+  text-align: center;
 }
 .button-quiet .material-symbols-outlined {
   font-size: 17px;
