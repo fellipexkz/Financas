@@ -1,25 +1,11 @@
 import { useEffect, useState } from "react";
 import type { User } from "firebase/auth";
 import {
-  Wallet,
-  LayoutGrid,
-  Receipt,
-  TrendingUp,
-  CalendarCheck,
-  CalendarDays,
-  Landmark,
-  Settings,
-  Menu,
-  ArrowUp,
-  ArrowDown,
-  X,
-  LogOut
-} from "lucide-react";
-import {
   fetchFinanceDocument,
   saveFinanceDocument,
   signOutUser,
-  subscribeFinanceDocument
+  subscribeFinanceDocument,
+  testConnection
 } from "../lib/firebase";
 import {
   extractFinanceDataFromRemote,
@@ -28,35 +14,53 @@ import {
   resolveSyncConflict
 } from "../lib/syncLogic";
 import { FINANCAS_SEED } from "../legacy/data";
-import { svgIconMarkup } from "../lib/icons";
+import { materialIconMarkup } from "../lib/icons";
 import { mountFinancasApp, type FinancasCloudBridge } from "../legacy/mountEngine";
 
 interface Props {
-  user: User;
+  mode: "cloud" | "guest";
+  user?: User | null;
+  onRequestLogin?: () => void;
 }
 
-type SyncState = "syncing" | "synced" | "offline" | "error";
+type SyncState = "syncing" | "synced" | "offline" | "error" | "local";
 
-export function FinancasWorkspace({ user }: Props) {
-  const [syncState, setSyncState] = useState<SyncState>("syncing");
+export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) {
+  const isGuest = mode === "guest" || !user;
+  const effectiveUid = isGuest ? "guest" : user.uid;
+  const effectiveEmail = isGuest ? "" : user.email || "";
+
+  const [syncState, setSyncState] = useState<SyncState>(isGuest ? "local" : "syncing");
   const [signingOut, setSigningOut] = useState(false);
 
-  const initials = (user.displayName || user.email || "U")
-    .trim()
-    .charAt(0)
-    .toLocaleUpperCase("pt-BR");
+  const initials = isGuest
+    ? "L"
+    : (user?.displayName || user?.email || "U")
+        .trim()
+        .charAt(0)
+        .toLocaleUpperCase("pt-BR");
 
   useEffect(() => {
+    if (!isGuest) {
+      void testConnection();
+    }
     const bridge: FinancasCloudBridge = {
-      uid: user.uid,
-      email: user.email || "",
+      uid: effectiveUid,
+      email: effectiveEmail,
+      isLocalOnly: isGuest,
+      onRequestLogin,
       seed: FINANCAS_SEED,
-      iconMarkup: svgIconMarkup,
-      fetchRemote: () => fetchFinanceDocument(user.uid),
-      saveRemote: (data, clientUpdatedAt, options) =>
-        saveFinanceDocument(user.uid, data, clientUpdatedAt, options),
-      subscribeRemote: (onData, onError) =>
-        subscribeFinanceDocument(user.uid, onData, onError),
+      iconMarkup: materialIconMarkup,
+      fetchRemote: isGuest
+        ? async () => null
+        : () => fetchFinanceDocument(effectiveUid),
+      saveRemote: isGuest
+        ? async () => {}
+        : (data, clientUpdatedAt, options) =>
+            saveFinanceDocument(effectiveUid, data, clientUpdatedAt, options),
+      subscribeRemote: isGuest
+        ? () => () => {}
+        : (onData, onError) => subscribeFinanceDocument(effectiveUid, onData, onError),
       extractFinanceDataFromRemote,
       extractRemoteTimestampMs,
       hasFinancialDataContent,
@@ -68,9 +72,13 @@ export function FinancasWorkspace({ user }: Props) {
     return () => {
       cleanup();
     };
-  }, [user.uid, user.email]);
+  }, [effectiveUid, effectiveEmail, isGuest, onRequestLogin]);
 
   const handleSignOut = async () => {
+    if (isGuest) {
+      onRequestLogin?.();
+      return;
+    }
     setSigningOut(true);
     try {
       await signOutUser();
@@ -85,7 +93,7 @@ export function FinancasWorkspace({ user }: Props) {
         <aside className="sidebar" id="sidebar">
           <a className="brand" href="#" aria-label="Finanças, visão geral" data-page="overview">
             <span className="brand-mark" aria-hidden="true">
-              <Wallet size={21} strokeWidth={2.1} className="app-icon" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">account_balance_wallet</span>
             </span>
             <span className="brand-copy">
               <strong>Finanças</strong>
@@ -95,32 +103,32 @@ export function FinancasWorkspace({ user }: Props) {
 
           <nav className="main-nav" aria-label="Navegação principal">
             <button className="nav-item active" data-page="overview">
-              <LayoutGrid size={17} className="app-icon" aria-hidden="true" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">dashboard</span>
               <span>Visão geral</span>
             </button>
             <button className="nav-item" data-page="expenses">
-              <Receipt size={17} className="app-icon" aria-hidden="true" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">receipt_long</span>
               <span>Gastos e receitas</span>
             </button>
             <button className="nav-item" data-page="investments">
-              <TrendingUp size={17} className="app-icon" aria-hidden="true" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">trending_up</span>
               <span>Investimentos</span>
             </button>
             <button className="nav-item" data-page="planning">
-              <CalendarCheck size={17} className="app-icon" aria-hidden="true" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">analytics</span>
               <span>Planejamento</span>
             </button>
             <button className="nav-item" data-page="commitments">
-              <CalendarDays size={17} className="app-icon" aria-hidden="true" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">calendar_month</span>
               <span>Compromissos</span>
               <span className="nav-count hidden" id="nav-payment-count"></span>
             </button>
             <button className="nav-item" data-page="balances">
-              <Landmark size={17} className="app-icon" aria-hidden="true" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">credit_card</span>
               <span>Contas e cartões</span>
             </button>
             <button className="nav-item" data-page="settings">
-              <Settings size={17} className="app-icon" aria-hidden="true" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">settings</span>
               <span>Configurações</span>
             </button>
           </nav>
@@ -128,33 +136,45 @@ export function FinancasWorkspace({ user }: Props) {
           <div className="sidebar-bottom">
             <div className="sidebar-account">
               <span className="sidebar-account-avatar" aria-hidden="true">
-                {user.photoURL ? (
+                {isGuest ? (
+                  <span className="material-symbols-outlined" aria-hidden="true">hard_drive</span>
+                ) : user?.photoURL ? (
                   <img src={user.photoURL} alt="" referrerPolicy="no-referrer" />
                 ) : (
                   initials
                 )}
               </span>
               <div className="sidebar-account-copy">
-                <strong title={user.displayName || user.email || "Usuário"}>
-                  {user.displayName || user.email?.split("@")[0] || "Conta"}
+                <strong title={isGuest ? "Modo local" : user?.displayName || effectiveEmail || "Usuário"}>
+                  {isGuest
+                    ? "Modo local"
+                    : user?.displayName || effectiveEmail.split("@")[0] || "Conta"}
                 </strong>
-                <small title={user.email || ""}>{user.email}</small>
+                <small title={isGuest ? "Salvo apenas neste navegador" : effectiveEmail}>
+                  {isGuest ? "Neste navegador" : effectiveEmail}
+                </small>
               </div>
               <button
                 type="button"
                 className="sidebar-logout-btn"
                 onClick={handleSignOut}
                 disabled={signingOut}
-                aria-label="Sair da conta"
-                title="Sair da conta"
+                aria-label={isGuest ? "Fazer login / Sincronizar na nuvem" : "Sair da conta"}
+                title={isGuest ? "Fazer login / Sincronizar na nuvem" : "Sair da conta"}
               >
-                <LogOut size={15} aria-hidden="true" />
+                {isGuest ? (
+                  <span className="material-symbols-outlined" aria-hidden="true">login</span>
+                ) : (
+                  <span className="material-symbols-outlined" aria-hidden="true">logout</span>
+                )}
               </button>
             </div>
 
             <div className="sync-status">
               <span className={`sync-dot sync-${syncState}`} aria-hidden="true"></span>
-              <span id="save-status">Sincronizando…</span>
+              <span id="save-status">
+                {isGuest ? "Modo local · Este navegador" : "Sincronizando…"}
+              </span>
             </div>
           </div>
         </aside>
@@ -162,7 +182,7 @@ export function FinancasWorkspace({ user }: Props) {
         <div className="workspace">
           <header className="topbar">
             <button className="icon-button menu-toggle" id="menu-toggle" aria-label="Abrir menu">
-              <Menu size={18} className="app-icon" aria-hidden="true" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">menu</span>
             </button>
             <div className="topbar-title">
               <p className="eyebrow" id="page-eyebrow">SEU RESUMO FINANCEIRO</p>
@@ -174,7 +194,7 @@ export function FinancasWorkspace({ user }: Props) {
                 data-action="quick-add-income"
                 aria-label="Adicionar receita"
               >
-                <ArrowUp size={15} className="app-icon" aria-hidden="true" />
+                <span className="material-symbols-outlined app-icon" aria-hidden="true">arrow_upward</span>
                 <span>Receita</span>
               </button>
               <button
@@ -182,17 +202,36 @@ export function FinancasWorkspace({ user }: Props) {
                 data-action="quick-add-expense"
                 aria-label="Adicionar despesa"
               >
-                <ArrowDown size={15} className="app-icon" aria-hidden="true" />
+                <span className="material-symbols-outlined app-icon" aria-hidden="true">arrow_downward</span>
                 <span>Despesa</span>
               </button>
             </div>
           </header>
 
+          {isGuest && (
+            <div className="local-mode-banner" role="region" aria-label="Aviso de modo local">
+              <div className="local-mode-banner-copy">
+                <span className="material-symbols-outlined" aria-hidden="true">hard_drive</span>
+                <span>Modo local · Dados salvos apenas neste navegador</span>
+              </div>
+              <button
+                type="button"
+                className="local-mode-banner-btn"
+                onClick={() => onRequestLogin?.()}
+              >
+                <span className="material-symbols-outlined" aria-hidden="true">login</span>
+                <span>Fazer login / Sincronizar na nuvem</span>
+              </button>
+            </div>
+          )}
+
           <main id="main-content" className="workspace-content" tabIndex={-1}>
             <div className="empty-inline">Carregando seus dados financeiros…</div>
           </main>
           <footer className="page-footer">
-            Dados sincronizados na nuvem com cache local rápido neste navegador.
+            {isGuest
+              ? "Dados salvos exclusivamente neste navegador (modo local). Exporte um backup JSON quando desejar."
+              : "Dados sincronizados na nuvem com cache local rápido neste navegador."}
           </footer>
         </div>
       </div>
@@ -206,7 +245,7 @@ export function FinancasWorkspace({ user }: Props) {
           </div>
           <form method="dialog">
             <button className="modal-close" aria-label="Fechar mini fatura" autoFocus>
-              <X size={16} className="app-icon" aria-hidden="true" />
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">close</span>
             </button>
           </form>
         </header>

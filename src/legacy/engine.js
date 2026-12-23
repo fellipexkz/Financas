@@ -2,6 +2,7 @@ export function mountFinancasApp(cloudBridge) {
   "use strict";
 
   const uid = cloudBridge.uid;
+  const isLocalOnly = Boolean(cloudBridge.isLocalOnly);
   const STORAGE_KEY = "financas-pessoais-v1:" + uid;
   const CATEGORY_MIGRATION_BACKUP_KEY = "financas-category-migration-backup-v1:" + uid;
   const DATABASE_NAME = "financas-pessoais";
@@ -367,7 +368,14 @@ export function mountFinancasApp(cloudBridge) {
         }
       }
       if (!disposed) render();
-      if (persistOptions.skipCloud !== true) {
+      if (isLocalOnly) {
+        if (!localOk) {
+          setSyncLabel("error", "Falha ao salvar");
+          showToast("Não consegui salvar neste navegador. Baixe um backup para proteger suas alterações.", true);
+          return;
+        }
+        setSyncLabel("local", "Salvo neste navegador");
+      } else if (persistOptions.skipCloud !== true) {
         try {
           await cloudBridge.saveRemote(dataToSave, stamp, { isCreate: !remoteDocExists, resetAt });
           remoteDocExists = true;
@@ -558,7 +566,7 @@ export function mountFinancasApp(cloudBridge) {
 
   function monthNavigationMarkup(period, target, label, periods = periodsAvailable()) {
     const index = periods.indexOf(period);
-    return `<div class="month-navigation"><button class="month-navigation-arrow" type="button" data-period-step="-1" data-period-target="${target}" aria-label="Mês anterior" ${index <= 0 ? "disabled" : ""}>&lt;</button><div class="select-wrap"><select class="select-compact" id="${target}-month" aria-label="${label}">${periodOptions(period, periods)}</select></div><button class="month-navigation-arrow" type="button" data-period-step="1" data-period-target="${target}" aria-label="Próximo mês" ${index < 0 || index >= periods.length - 1 ? "disabled" : ""}>&gt;</button></div>`;
+    return `<div class="month-navigation"><button class="month-navigation-arrow" type="button" data-period-step="-1" data-period-target="${target}" aria-label="Mês anterior" ${index <= 0 ? "disabled" : ""}>${icon("chevron-left")}</button><div class="select-wrap"><select class="select-compact" id="${target}-month" aria-label="${label}">${periodOptions(period, periods)}</select></div><button class="month-navigation-arrow" type="button" data-period-step="1" data-period-target="${target}" aria-label="Próximo mês" ${index < 0 || index >= periods.length - 1 ? "disabled" : ""}>${icon("chevron-right")}</button></div>`;
   }
 
   function monthBase(period) {
@@ -857,30 +865,24 @@ export function mountFinancasApp(cloudBridge) {
   }
 
   const bankLogoAssets = [
-    { match: "itau", label: "Itaú", light: "assets/banks/Itau.png", dark: "assets/banks/Itau-Fundo.png" },
-    { match: "mercado-pago", label: "Mercado Pago", light: "assets/banks/Mercado-Pago.png", dark: "assets/banks/Mercado-Pago-Fundo.png" },
-    { match: "nubank", label: "Nubank", light: "assets/banks/Nubank.png", dark: "assets/banks/Nubank-Fundo.png" },
-    { match: "picpay", label: "PicPay", light: "assets/banks/PicPay.png", dark: "assets/banks/PicPay-Fundo.png" },
-    { match: "sicoob", label: "Sicoob", light: "assets/banks/Sicoob.png", dark: "assets/banks/Sicoob-Fundo.png" },
-    { match: "pierre", label: "Pierre", light: "assets/banks/Pierre.webp", dark: "assets/banks/Pierre.webp" },
-    { match: "99", label: "99", light: "assets/banks/99.svg", dark: "assets/banks/99.svg" }
+    { match: "itau", label: "Itaú", light: "/assets/aistudio/Itau_6a8795d7.png", dark: "/assets/aistudio/Itau-Fundo_362fe00a.png", lightClass: "is-filled", darkClass: "is-filled is-itau-dark" },
+    { match: "mercado-pago", label: "Mercado Pago", light: "/assets/aistudio/Mercado-Pago_dba25260.png", dark: "/assets/aistudio/Mercado-Pago-Fundo_05252cb0.png", lightClass: "is-light-icon", darkClass: "is-filled" },
+    { match: "nubank", label: "Nubank", light: "/assets/aistudio/Nubank_eeec09d6.png", dark: "/assets/aistudio/Nubank-Fundo_67062eb3.png", lightClass: "is-light-icon", darkClass: "is-filled" },
+    { match: "picpay", label: "PicPay", light: "/assets/aistudio/PicPay_20aa21fc.png", dark: "/assets/aistudio/PicPay-Fundo_3b4a6fce.png", lightClass: "is-light-icon", darkClass: "is-filled" },
+    { match: "sicoob", label: "Sicoob", light: "/assets/aistudio/Sicoob_df4690e6.png", dark: "/assets/aistudio/Sicoob-Fundo_acc20591.png", lightClass: "is-light-icon", darkClass: "is-filled" },
+    { match: "pierre", label: "Pierre", light: "/assets/aistudio/Pierre_9afc27c3.webp", dark: "/assets/aistudio/Pierre_9afc27c3.webp", lightClass: "is-filled", darkClass: "is-filled" },
+    { match: "99", label: "99", light: "/assets/aistudio/99_2d69451e.png", dark: "/assets/aistudio/99_2d69451e.png", lightClass: "is-filled is-99", darkClass: "is-filled is-99" }
   ];
 
   function bankLogoMarkup(name) {
     const key = bankKey(name);
-    const palette = {
-      itau: { bg: "#ec7000", fg: "#fff", label: "It" },
-      "mercado-pago": { bg: "#009ee3", fg: "#fff", label: "MP" },
-      nubank: { bg: "#820ad1", fg: "#fff", label: "Nu" },
-      picpay: { bg: "#11c76f", fg: "#fff", label: "PP" },
-      sicoob: { bg: "#003641", fg: "#7db61c", label: "Sc" },
-      pierre: { bg: "#2b423e", fg: "#d9eee6", label: "Pi" },
-      "99": { bg: "#ffd400", fg: "#1a1a1a", label: "99" }
-    };
-    const match = Object.keys(palette).find((k) => key.includes(k));
-    if (!match) return `<span class="account-mark bank-logo-mark bank-logo-fallback" aria-hidden="true">${esc(String(name || "B").trim().charAt(0).toLocaleUpperCase("pt-BR") || "B")}</span>`;
-    const brand = palette[match];
-    return `<span class="account-mark bank-logo-mark bank-logo-monogram" style="background:${brand.bg};color:${brand.fg}" aria-hidden="true">${brand.label}</span>`;
+    const logo = bankLogoAssets.find((item) => key.includes(item.match));
+    if (!logo) return `<span class="account-mark bank-logo-mark bank-logo-fallback" aria-hidden="true">${esc(String(name || "B").trim().charAt(0).toLocaleUpperCase("pt-BR") || "B")}</span>`;
+    const effectiveTheme = document.documentElement.dataset.theme || (data.theme === "system" && systemThemeQuery?.matches ? "dark" : data.theme === "dark" ? "dark" : "light");
+    const isDark = effectiveTheme === "dark";
+    const src = isDark ? logo.dark : logo.light;
+    const variantClass = isDark ? logo.darkClass : logo.lightClass;
+    return `<span class="account-mark bank-logo-mark ${variantClass}"><img class="bank-logo-image" src="${src}" alt="Logo ${esc(logo.label)}" decoding="async"></span>`;
   }
 
   function bankSelectOptions(selected = "") {
@@ -1728,7 +1730,7 @@ export function mountFinancasApp(cloudBridge) {
         <td><strong>${esc(item.name)}</strong><span class="sub-cell">${esc(item.account || "Sem conta")}</span>${item.autoCardInvoice ? '<span class="sub-cell">Gerada automaticamente pelas compras no cartão</span>' : ""}</td>
         <td class="amount-cell"><span class="split-amount"><strong>${money(included)}</strong>${item.projected ? `<small>Inclui parcelas previstas</small>` : raw !== included ? `<small>do original <em>${money(raw)}</em></small>` : ""}</span></td>
         <td>${statusPill(status[0], status[1])}</td>
-        <td><div class="table-actions"><button class="button button-quiet" data-action="toggle-payment" data-id="${esc(item.id)}">${icon("check")} ${item.paid ? "Reabrir" : "Marcar pago"}</button>${item.autoCardInvoice ? "" : `<button class="small-action" data-action="edit-payment" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-payment" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.name)}">${icon("trash")}</button>`}</div></td>
+        <td><div class="table-actions"><button class="button button-quiet" data-action="toggle-payment" data-id="${esc(item.id)}">${item.paid ? icon("undo") : icon("check")} ${item.paid ? "Reabrir" : "Marcar pago"}</button>${item.autoCardInvoice ? "" : `<button class="small-action" data-action="edit-payment" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-payment" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.name)}">${icon("trash")}</button>`}</div></td>
       </tr>`;
     }).join("");
     return `<div class="table-wrap"><table><thead><tr><th>Vencimento</th><th>Conta / compromisso</th><th>Valor previsto</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
@@ -1795,7 +1797,7 @@ export function mountFinancasApp(cloudBridge) {
       <td><strong>${esc(item.person)}</strong></td><td>${esc(item.description || "Reembolso")}</td>
       <td class="amount-cell">${money(item.amount)}</td><td>${item.dueDate ? esc(dateText(item.dueDate)) : "<span class='sub-cell'>Sem vencimento</span>"}</td>
       <td>${item.paid ? statusPill("Pago", "paid") : statusPill("Em aberto", "")}</td>
-      <td><div class="table-actions"><button class="button button-quiet" data-action="toggle-receivable" data-id="${esc(item.id)}">${icon("check")} ${item.paid ? "Reabrir" : "Recebido"}</button><button class="small-action" data-action="edit-receivable" data-id="${esc(item.id)}" aria-label="Editar valor a receber">${icon("edit")}</button><button class="small-action danger" data-action="delete-receivable" data-id="${esc(item.id)}" aria-label="Excluir valor a receber">${icon("trash")}</button></div></td>
+      <td><div class="table-actions"><button class="button button-quiet" data-action="toggle-receivable" data-id="${esc(item.id)}">${item.paid ? icon("undo") : icon("check")} ${item.paid ? "Reabrir" : "Recebido"}</button><button class="small-action" data-action="edit-receivable" data-id="${esc(item.id)}" aria-label="Editar valor a receber">${icon("edit")}</button><button class="small-action danger" data-action="delete-receivable" data-id="${esc(item.id)}" aria-label="Excluir valor a receber">${icon("trash")}</button></div></td>
     </tr>`).join("");
     return `<div class="summary-strip"><div class="summary-mini"><span>Em aberto</span><strong>${money(totals.open)}</strong></div><div class="summary-mini"><span>Total registrado</span><strong>${money(totals.all)}</strong></div><div class="summary-mini"><span>Registros pendentes</span><strong>${totals.openItems.length}</strong></div></div>
       <section class="card table-card"><div class="table-heading"><div><h3>Reembolsos e despesas divididas</h3><p>Valores já recebidos ficam no histórico e saem do total em aberto.</p></div><button class="button button-light" data-action="add-receivable">${icon("plus")} Adicionar</button></div><div class="tabs receivable-filters" role="tablist" aria-label="Filtrar valores a receber">${filters.map((filter) => `<button class="tab-button ${view.receivableFilter === filter.id ? "active" : ""}" type="button" data-receivable-filter="${filter.id}">${filter.label}</button>`).join("")}</div>${rows ? `<div class="table-wrap"><table><thead><tr><th>Pessoa</th><th>Descrição</th><th>Valor</th><th>Prazo</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-inline">Nenhum valor ${view.receivableFilter === "paid" ? "pago" : "pendente"} neste filtro.</div>`}</section>
@@ -1829,7 +1831,7 @@ export function mountFinancasApp(cloudBridge) {
 
   function renderCommitments() {
     const tab = view.commitmentTab;
-    const tabAction = (key, label) => `<button class="tab-button ${tab === key ? "active" : ""}" data-tab="${key}">${label}</button>`;
+    const tabAction = (key, label, iconKey) => `<button class="tab-button ${tab === key ? "active" : ""}" data-tab="${key}">${icon(iconKey)}<span>${label}</span></button>`;
     let body = "";
     let action = "";
     if (tab === "payments") {
@@ -1864,7 +1866,7 @@ export function mountFinancasApp(cloudBridge) {
       body = renderInstallments();
     }
     return `<section class="page-intro"><div><h2>Compromissos</h2><p>Pagamentos, reembolsos e parcelas futuras em áreas separadas.</p></div><div class="page-intro-actions">${action}</div></section>
-      <div class="commitment-head"><div class="tabs" role="tablist" aria-label="Tipo de compromisso">${tabAction("payments", "Pagamentos")}${tabAction("invoices", "Faturas")}${tabAction("recurring", "Recorrências")}${tabAction("receivables", "A receber")}${tabAction("installments", "Parcelas")}</div><span class="helper-copy">Valores reais e projeções recorrentes ficam separados.</span></div>
+      <div class="commitment-head"><div class="tabs" role="tablist" aria-label="Tipo de compromisso">${tabAction("payments", "Pagamentos", "event-note")}${tabAction("invoices", "Faturas", "receipt")}${tabAction("recurring", "Recorrências", "recurring")}${tabAction("receivables", "A receber", "payments")}${tabAction("installments", "Parcelas", "calendar")}</div><span class="helper-copy">Valores reais e projeções recorrentes ficam separados.</span></div>
       ${body}`;
   }
 
@@ -1872,7 +1874,7 @@ export function mountFinancasApp(cloudBridge) {
     const credits = creditTotals();
     const accounts = [...data.bankAccounts].sort((a, b) => Number(b.id === data.primaryBankAccountId) - Number(a.id === data.primaryBankAccountId));
     const configuredAccounts = accounts.map((item) => `<article class="account-card ${item.id === data.primaryBankAccountId ? "primary-account" : ""}"><div class="account-card-top">${bankLogoMarkup(bankName(item.bankId))}<div class="account-card-copy"><span>${esc(bankName(item.bankId))}${item.id === data.primaryBankAccountId ? '<span class="primary-tag">Principal</span>' : ""}</span><strong>${esc(item.name)}</strong></div><div class="table-actions"><button class="small-action" data-action="edit-bank-account" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-bank-account" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.name)}">${icon("trash")}</button></div></div><div class="account-card-bottom"><strong>${money(item.amount)}</strong>${item.id !== data.primaryBankAccountId ? `<button class="card-link" data-action="set-primary-account" data-id="${esc(item.id)}">Definir como principal</button>` : `<span class="helper-copy">Saldo principal</span>`}</div></article>`).join("");
-    const cashBalances = data.balances.filter((item) => item.id !== "account" || Number(item.amount || 0) > 0).map((item) => `<article class="account-card cash-account"><div class="account-card-top"><div class="account-mark">${item.id === "cofrinho" ? "✦" : "R$"}</div><div class="account-card-copy"><span>Dinheiro</span><strong>${esc(item.id === "account" ? "Conta sem banco" : item.name)}</strong></div><button class="small-action" data-action="edit-balances" aria-label="Editar saldos">${icon("edit")}</button></div><div class="account-card-bottom"><strong>${money(item.amount)}</strong><span class="helper-copy">Atualizado manualmente</span></div></article>`).join("");
+    const cashBalances = data.balances.filter((item) => item.id !== "account" || Number(item.amount || 0) > 0).map((item) => `<article class="account-card cash-account"><div class="account-card-top"><div class="account-mark">${item.id === "cofrinho" ? icon("savings") : icon("wallet")}</div><div class="account-card-copy"><span>Dinheiro</span><strong>${esc(item.id === "account" ? "Conta sem banco" : item.name)}</strong></div><button class="small-action" data-action="edit-balances" aria-label="Editar saldos">${icon("edit")}</button></div><div class="account-card-bottom"><strong>${money(item.amount)}</strong><span class="helper-copy">Atualizado manualmente</span></div></article>`).join("");
     const balanceCards = configuredAccounts + cashBalances;
     const limitCards = data.creditLimits.map((item, index) => {
       const institution = bankName(item.bankId, item.name);
@@ -1884,7 +1886,7 @@ export function mountFinancasApp(cloudBridge) {
       const dueDate = item.dueDate ? dateText(item.dueDate) : "Definir data";
       const invalidCycleDates = Boolean(item.closingDate && item.dueDate && !cardInvoiceDatesValid(item));
       const nextInvoice = next?.unassigned ? "Há pagamentos sem cartão vinculado" : unassignedPurchases ? `${unassignedPurchases} compra(s) aguardando datas da fatura` : next ? `${money(next.amount)} · ${esc(shortMonthText(next.period, true))}` : "Sem fatura automática pendente";
-      return `<article class="limit-card"><div class="limit-card-top"><div><span class="card-institution">${esc(institution)} ${index === 0 ? '<b class="primary-tag">Cartão Principal</b>' : ""}</span><strong>${esc(item.cardName || `Cartão ${institution}`)}</strong></div>${bankLogoMarkup(institution)}</div><div class="limit-used">Usado ${money(item.used)}</div><div class="limit-value-row"><span>Disponível ${money(item.available)}</span><small>de ${money(item.total)}</small></div><div class="limit-track"><span style="width:${percent}%"></span></div><div class="card-cycle-dates"><div><span>Próximo fechamento</span><strong>${esc(closingDate)}</strong></div><div><span>Próximo vencimento</span><strong>${esc(dueDate)}</strong></div></div><p class="card-cycle-note ${invalidCycleDates ? "warning" : ""}">${invalidCycleDates ? "Essas datas parecem pertencer a ciclos diferentes. Corrija o fechamento ou vencimento para vincular as compras à fatura certa." : "Com as datas preenchidas, compras novas entram na fatura certa e atualizam o limite. Ajuste-as quando o banco alterar o calendário."}</p><div class="card-next-row"><span>Próxima fatura</span><strong>${nextInvoice}</strong></div><div class="card-next-row"><span>Parcelas até</span><strong>${end === "Cartão não vinculado" ? end : end ? esc(monthText(end, true)) : "Sem parcelas futuras"}</strong></div><div class="table-actions account-actions"><button class="small-action" data-action="move-card-up" data-id="${esc(item.id)}" aria-label="Mover ${esc(item.cardName || institution)} para cima" ${index === 0 ? "disabled" : ""}>↑</button><button class="small-action" data-action="move-card-down" data-id="${esc(item.id)}" aria-label="Mover ${esc(item.cardName || institution)} para baixo" ${index === data.creditLimits.length - 1 ? "disabled" : ""}>↓</button><button class="small-action" data-action="edit-card" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.cardName || institution)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-card" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.cardName || institution)}">${icon("trash")}</button></div></article>`;
+      return `<article class="limit-card"><div class="limit-card-top"><div><span class="card-institution">${esc(institution)} ${index === 0 ? '<b class="primary-tag">Cartão Principal</b>' : ""}</span><strong>${esc(item.cardName || `Cartão ${institution}`)}</strong></div>${bankLogoMarkup(institution)}</div><div class="limit-used">Usado ${money(item.used)}</div><div class="limit-value-row"><span>Disponível ${money(item.available)}</span><small>de ${money(item.total)}</small></div><div class="limit-track"><span style="width:${percent}%"></span></div><div class="card-cycle-dates"><div><span>Próximo fechamento</span><strong>${esc(closingDate)}</strong></div><div><span>Próximo vencimento</span><strong>${esc(dueDate)}</strong></div></div><p class="card-cycle-note ${invalidCycleDates ? "warning" : ""}">${invalidCycleDates ? "Essas datas parecem pertencer a ciclos diferentes. Corrija o fechamento ou vencimento para vincular as compras à fatura certa." : "Com as datas preenchidas, compras novas entram na fatura certa e atualizam o limite. Ajuste-as quando o banco alterar o calendário."}</p><div class="card-next-row"><span>Próxima fatura</span><strong>${nextInvoice}</strong></div><div class="card-next-row"><span>Parcelas até</span><strong>${end === "Cartão não vinculado" ? end : end ? esc(monthText(end, true)) : "Sem parcelas futuras"}</strong></div><div class="table-actions account-actions"><button class="small-action" data-action="move-card-up" data-id="${esc(item.id)}" aria-label="Mover ${esc(item.cardName || institution)} para cima" ${index === 0 ? "disabled" : ""}>${icon("arrow-up")}</button><button class="small-action" data-action="move-card-down" data-id="${esc(item.id)}" aria-label="Mover ${esc(item.cardName || institution)} para baixo" ${index === data.creditLimits.length - 1 ? "disabled" : ""}>${icon("arrow-down")}</button><button class="small-action" data-action="edit-card" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.cardName || institution)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-card" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.cardName || institution)}">${icon("trash")}</button></div></article>`;
     }).join("");
     return `<section class="page-intro"><div><h2>Contas e cartões</h2><p>Cadastre bancos, contas e cartões para acompanhar seus saldos e limites juntos.</p></div><div class="page-intro-actions"><button class="button button-light" data-action="add-bank-account">${icon("plus")} Conta + cartão</button><button class="button button-primary" data-action="add-card">${icon("plus")} Só cartão</button></div></section>
       <div class="summary-strip"><div class="summary-mini"><span>Dinheiro registrado</span><strong>${money(balanceTotal())}</strong></div><div class="summary-mini"><span>Limites utilizados</span><strong>${money(credits.used)}</strong></div><div class="summary-mini"><span>Crédito disponível</span><strong>${money(credits.available)}</strong></div></div>
@@ -2127,8 +2129,8 @@ export function mountFinancasApp(cloudBridge) {
       <button class="card-link" type="button" data-action="report-select-none">Desmarcar todas</button></div>
       <div class="report-sections">${Object.entries(reportSections).map(([key, label]) => `<label><input type="checkbox" name="report-section" value="${key}" checked> ${label}</label>`).join("")}</div></fieldset>
       <label class="report-details"><input id="report-details" type="checkbox"> Incluir movimentações detalhadas do período</label>
-      <div class="toolbar"><button type="button" class="button button-primary" data-action="report-download">Baixar arquivo</button>
-      <button type="button" class="button button-light" data-action="report-copy">Copiar para a área de transferência</button></div></section>`;
+      <div class="toolbar"><button type="button" class="button button-primary" data-action="report-download">${icon("download")} Baixar arquivo</button>
+      <button type="button" class="button button-light" data-action="report-copy">${icon("copy")} Copiar para a área de transferência</button></div></section>`;
   }
 
   function markdownCell(value, key = "") {
@@ -2212,13 +2214,23 @@ export function mountFinancasApp(cloudBridge) {
       const investmentCount = data.investmentAccounts.filter((item) => item.institutionId === bank.id).length;
       return `<div class="bank-directory-row">${bankLogoMarkup(bank.name)}<div class="bank-directory-copy"><strong>${esc(bank.name)}</strong><small>${accountCount} conta(s) · ${cardCount} cartão(ões) · ${investmentCount} investimento(s)</small></div><div class="table-actions"><button class="small-action" data-action="edit-bank" data-id="${esc(bank.id)}" aria-label="Editar ${esc(bank.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-bank" data-id="${esc(bank.id)}" aria-label="Excluir ${esc(bank.name)}">${icon("trash")}</button></div></div>`;
     }).join("");
+    const localModeCard = isLocalOnly
+      ? `<section class="card settings-section local-settings-card"><div class="card-header"><div><h3 class="card-title">Armazenamento local</h3><p class="card-subtitle">Modo local · Dados salvos apenas neste navegador.</p></div><button class="button button-primary" type="button" data-action="request-login">${icon("login")} Fazer login / Sincronizar na nuvem</button></div><p class="soft-note">Seus dados locais continuam intactos ao abrir a tela de login. Para manter cópias em outros dispositivos, entre com uma conta ou exporte um backup JSON.</p></section>`
+      : "";
+    const dangerTitle = isLocalOnly
+      ? "Apagar todos os dados salvos neste navegador"
+      : "Apagar todos os dados deste app na nuvem e neste navegador";
+    const dangerDesc = isLocalOnly
+      ? "Contas, cartões, faturas, recorrências e lançamentos locais serão removidos permanentemente."
+      : "Contas, cartões, faturas, recorrências e lançamentos serão removidos de todos os seus dispositivos.";
     return `<section class="page-intro"><div><h2>Configurações</h2><p>Personalize a aparência e cuide dos seus dados e instituições.</p></div></section>
+      ${localModeCard}
       <section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Aparência</h3><p class="card-subtitle">Escolha como o app será exibido neste navegador.</p></div></div>${themeSegments(data.theme, [["light","Claro"],["dark","Escuro"],["system","Sistema"]])}</section>
       <section class="card settings-section app-activity-section"><div class="card-header"><div><h3 class="card-title">Atividade no app</h3><p class="card-subtitle">A ação mais recente aparece primeiro, com os dados adicionados, alterados ou excluídos.</p></div></div>${renderActivityLog()}</section>
       <section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Bancos e instituições</h3><p class="card-subtitle">Cadastre cada instituição uma vez e escolha-a em contas, cartões e investimentos.</p></div><button class="button button-primary" data-action="add-bank">${icon("plus")} Novo banco</button></div><div class="bank-directory">${banks || `<div class="empty-inline">Nenhuma instituição cadastrada.</div>`}</div></section>
-      <section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Cópia e restauração</h3><p class="card-subtitle">Exporte seus registros para transferir entre navegadores ou recuperar uma cópia.</p></div></div><div class="toolbar settings-backup-actions"><button class="button button-light" data-action="export-backup">${icon("upload")} Baixar backup JSON</button><button class="button button-light" data-action="import-backup">${icon("receipt")} Restaurar backup</button></div><p class="soft-note">O arquivo preserva as coleções financeiras, as preferências, a ordem dos cartões, os ciclos ignorados e o histórico de atividade.</p></section>
+      <section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Cópia e restauração</h3><p class="card-subtitle">Exporte seus registros para transferir entre navegadores ou recuperar uma cópia.</p></div></div><div class="toolbar settings-backup-actions"><button class="button button-light" data-action="export-backup">${icon("download")} Baixar backup JSON</button><button class="button button-light" data-action="import-backup">${icon("upload")} Restaurar backup</button></div><p class="soft-note">O arquivo preserva as coleções financeiras, as preferências, a ordem dos cartões, os ciclos ignorados e o histórico de atividade.</p></section>
       ${renderReportControls()}
-      <section class="card settings-section danger-zone"><div class="card-header"><div><h3 class="card-title">Zona de Perigo</h3><p class="card-subtitle">A exclusão de todos os dados é permanente.</p></div></div><div class="danger-zone-content"><div class="danger-zone-copy"><strong>Apagar todos os dados deste app na nuvem e neste navegador</strong><span>Contas, cartões, faturas, recorrências e lançamentos serão removidos de todos os seus dispositivos.</span></div><button class="button button-danger" type="button" data-action="start-delete-confirmation">Apagar todos os dados</button></div></section>`;
+      <section class="card settings-section danger-zone"><div class="card-header"><div><h3 class="card-title">Zona de Perigo</h3><p class="card-subtitle">A exclusão de todos os dados é permanente.</p></div></div><div class="danger-zone-content"><div class="danger-zone-copy"><strong>${dangerTitle}</strong><span>${dangerDesc}</span></div><button class="button button-danger" type="button" data-action="start-delete-confirmation">${icon("trash")} Apagar todos os dados</button></div></section>`;
   }
 
   function purchaseSimulationMarkup(period, spent, budgetTotal) {
@@ -2334,7 +2346,7 @@ export function mountFinancasApp(cloudBridge) {
   }
 
   async function initializeApp() {
-    setSyncLabel("syncing", "Sincronizando…");
+    setSyncLabel(isLocalOnly ? "local" : "syncing", isLocalOnly ? "Carregando dados locais…" : "Sincronizando…");
     let localCache = { restored: clone(seed), hasLocal: false, stamp: 0 };
     try {
       localCache = await loadLocalCache();
@@ -2345,6 +2357,22 @@ export function mountFinancasApp(cloudBridge) {
     data = localCache.restored;
     lastStorageTimestamp = Math.max(lastStorageTimestamp, localCache.stamp || 0);
     appReady = true;
+
+    if (isLocalOnly) {
+      setSyncLabel("local", "Modo local · Este navegador");
+      if (!hasFinancialData()) {
+        render();
+        openOnboardingModal();
+        return;
+      }
+      const generatedRecurringCount = generateDueRecurringExpenses();
+      if (generatedRecurringCount) {
+        await persist(`${generatedRecurringCount} cobrança(s) recorrente(s) lançada(s) automaticamente`, { action: "Geradas automaticamente", entity: "Despesas recorrentes", name: `${generatedRecurringCount} cobrança(s)`, detail: `Competência ${periodOf(localToday())}` });
+      } else {
+        render();
+      }
+      return;
+    }
 
     // Render fast from local cache while checking Firestore.
     if (localCache.hasLocal && hasFinancialData(data)) {
@@ -2493,7 +2521,7 @@ export function mountFinancasApp(cloudBridge) {
     if (!$("[data-onboarding-content]", root)) root.innerHTML = `<div class="modal-backdrop"><section class="modal onboarding-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><h2 id="modal-title">Bem-vindo ao Finanças</h2><p>Vamos preparar seu espaço financeiro em alguns passos simples.</p></div></div><div data-onboarding-content></div></section></div>`;
     const contentRoot = $("[data-onboarding-content]", root);
     if (onboardingStep === 1) {
-      contentRoot.innerHTML = `<div class="modal-form"><div class="onboarding-step"><span>Passo 1 de 3</span><h3>Boas-vindas. Vamos deixar tudo pronto para você.</h3><p>Escolha como prefere ver o app. Você poderá alterar o tema depois nas Configurações.</p>${themeSegments(onboardingValues.theme, [["light","Modo Claro"],["dark","Modo Escuro"],["system","Seguir o Sistema"]])}</div><div class="onboarding-backup-box"><strong>Já usava o Finanças antes?</strong><span>Importe seu backup JSON local agora para enviar todo o seu histórico para a nuvem.</span><button type="button" class="button button-light" data-action="import-backup">${icon("upload")} Restaurar backup JSON local</button></div><div class="modal-actions"><span></span><button type="button" class="button button-primary" data-action="onboarding-next">Continuar</button></div></div>`;
+      contentRoot.innerHTML = `<div class="modal-form"><div class="onboarding-step"><span>Passo 1 de 3</span><h3>Boas-vindas. Vamos deixar tudo pronto para você.</h3><p>Escolha como prefere ver o app. Você poderá alterar o tema depois nas Configurações.</p>${themeSegments(onboardingValues.theme, [["light","Modo Claro"],["dark","Modo Escuro"],["system","Seguir o Sistema"]])}</div><div class="onboarding-backup-box"><strong>Já usava o Finanças antes?</strong><span>${isLocalOnly ? "Importe seu backup JSON local agora para restaurar seu histórico neste navegador." : "Importe seu backup JSON local agora para enviar todo o seu histórico para a nuvem."}</span><button type="button" class="button button-light" data-action="import-backup">${icon("upload")} Restaurar backup JSON local</button></div><div class="modal-actions"><span></span><button type="button" class="button button-primary" data-action="onboarding-next">Continuar</button></div></div>`;
       return;
     }
     if (onboardingStep === 2) {
@@ -2628,16 +2656,21 @@ export function mountFinancasApp(cloudBridge) {
     resetViewToCurrentMonth();
     applyTheme();
     await writeLocalCacheOnly(data, resetStamp);
-    setSyncLabel("syncing", "Apagando na nuvem…");
-    try {
-      await cloudBridge.saveRemote(clone(data), resetStamp, { isCreate: !remoteDocExists, resetAt: resetStamp });
-      remoteDocExists = true;
-      setSyncLabel("synced", "Dados apagados na nuvem");
-      showToast("Todos os dados foram apagados na nuvem e neste dispositivo.");
-    } catch (cloudError) {
-      console.error("Failed to reset Firestore document:", cloudError);
-      setSyncLabel("error", "Erro ao apagar na nuvem");
-      showToast("Os dados locais foram apagados, mas não foi possível atualizar a nuvem agora.", true);
+    if (isLocalOnly) {
+      setSyncLabel("local", "Dados locais apagados");
+      showToast("Todos os dados locais foram apagados deste navegador.");
+    } else {
+      setSyncLabel("syncing", "Apagando na nuvem…");
+      try {
+        await cloudBridge.saveRemote(clone(data), resetStamp, { isCreate: !remoteDocExists, resetAt: resetStamp });
+        remoteDocExists = true;
+        setSyncLabel("synced", "Dados apagados na nuvem");
+        showToast("Todos os dados foram apagados na nuvem e neste dispositivo.");
+      } catch (cloudError) {
+        console.error("Failed to reset Firestore document:", cloudError);
+        setSyncLabel("error", "Erro ao apagar na nuvem");
+        showToast("Os dados locais foram apagados, mas não foi possível atualizar a nuvem agora.", true);
+      }
     }
     render();
     openOnboardingModal();
@@ -3492,7 +3525,7 @@ export function mountFinancasApp(cloudBridge) {
         const shouldShowOnboarding = !hasFinancialData();
         resetViewToCurrentMonth();
         if (hasFinancialData(data)) localResetTimestamp = 0;
-        await persist("Backup restaurado e sincronizado na nuvem");
+        await persist(isLocalOnly ? "Backup restaurado neste navegador" : "Backup restaurado e sincronizado na nuvem");
         closeModal();
         if (shouldShowOnboarding) openOnboardingModal();
       } catch (error) {
@@ -3605,6 +3638,7 @@ export function mountFinancasApp(cloudBridge) {
       return;
     }
 
+    if (action === "request-login") { cloudBridge.onRequestLogin?.(); return; }
     if (action === "export-backup") return exportBackup();
     if (action === "import-backup") return $("#backup-file").click();
     if (action === "start-delete-confirmation") return openDeleteWordModal();

@@ -1,6 +1,5 @@
 import { useState } from "react";
 import type { User } from "firebase/auth";
-import { MailCheck, RefreshCw, LogOut } from "lucide-react";
 import { resendVerificationEmail, signOutUser, friendlyAuthError } from "../lib/firebase";
 
 interface Props {
@@ -50,7 +49,7 @@ export function EmailVerificationScreen({ user, onVerified }: Props) {
     <div className="auth-shell auth-shell-centered">
       <main className="auth-card auth-verify-card">
         <div className="auth-verify-icon" aria-hidden="true">
-          <MailCheck size={28} />
+          <span className="material-symbols-outlined" aria-hidden="true">mark_email_read</span>
         </div>
         <span className="auth-eyebrow">CONFIRMAÇÃO NECESSÁRIA</span>
         <h2>Verifique seu e-mail</h2>
@@ -77,7 +76,7 @@ export function EmailVerificationScreen({ user, onVerified }: Props) {
             onClick={handleCheck}
             disabled={busy}
           >
-            <RefreshCw size={15} aria-hidden="true" />
+            <span className="material-symbols-outlined app-icon" aria-hidden="true">refresh</span>
             <span>{busy ? "Verificando..." : "Já verifiquei — Continuar"}</span>
           </button>
           <button
@@ -94,7 +93,7 @@ export function EmailVerificationScreen({ user, onVerified }: Props) {
             onClick={() => void signOutUser()}
             disabled={busy}
           >
-            <LogOut size={15} aria-hidden="true" />
+            <span className="material-symbols-outlined app-icon" aria-hidden="true">logout</span>
             <span>Sair e usar outra conta</span>
           </button>
         </div>

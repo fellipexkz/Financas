@@ -1,5 +1,4 @@
 import { useState, type FormEvent } from "react";
-import { Wallet, ShieldCheck, Cloud, RefreshCw, Mail, Lock, Eye, EyeOff, ArrowRight } from "lucide-react";
 import {
   friendlyAuthError,
   registerWithEmail,
@@ -10,7 +9,11 @@ import {
 
 type AuthMode = "login" | "register" | "reset";
 
-export function LoginScreen() {
+interface LoginScreenProps {
+  onContinueLocal: () => void;
+}
+
+export function LoginScreen({ onContinueLocal }: LoginScreenProps) {
   const [mode, setMode] = useState<AuthMode>("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -94,7 +97,7 @@ export function LoginScreen() {
       <aside className="auth-brand-panel" aria-label="Apresentação do Finanças">
         <div className="auth-brand-header">
           <span className="brand-mark" aria-hidden="true">
-            <Wallet size={22} strokeWidth={2.1} />
+            <span className="material-symbols-outlined" aria-hidden="true">account_balance_wallet</span>
           </span>
           <div className="brand-copy">
             <strong>Finanças</strong>
@@ -113,7 +116,7 @@ export function LoginScreen() {
         <ul className="auth-feature-list">
           <li>
             <span className="auth-feature-icon" aria-hidden="true">
-              <Cloud size={17} />
+              <span className="material-symbols-outlined" aria-hidden="true">cloud_sync</span>
             </span>
             <div>
               <strong>Sincronização em tempo real</strong>
@@ -122,7 +125,7 @@ export function LoginScreen() {
           </li>
           <li>
             <span className="auth-feature-icon" aria-hidden="true">
-              <ShieldCheck size={17} />
+              <span className="material-symbols-outlined" aria-hidden="true">verified_user</span>
             </span>
             <div>
               <strong>Acesso privado por conta</strong>
@@ -131,7 +134,7 @@ export function LoginScreen() {
           </li>
           <li>
             <span className="auth-feature-icon" aria-hidden="true">
-              <RefreshCw size={17} />
+              <span className="material-symbols-outlined" aria-hidden="true">sync</span>
             </span>
             <div>
               <strong>Backup JSON quando quiser</strong>
@@ -147,7 +150,7 @@ export function LoginScreen() {
         <div className="auth-card">
           <div className="auth-mobile-brand">
             <span className="brand-mark" aria-hidden="true">
-              <Wallet size={20} strokeWidth={2.1} />
+              <span className="material-symbols-outlined" aria-hidden="true">account_balance_wallet</span>
             </span>
             <div>
               <strong>Finanças</strong>
@@ -224,7 +227,7 @@ export function LoginScreen() {
             <div className="auth-field">
               <label htmlFor="auth-email">E-mail</label>
               <div className="auth-input-wrap">
-                <Mail size={16} className="auth-input-icon" aria-hidden="true" />
+                <span className="material-symbols-outlined auth-input-icon" aria-hidden="true">mail</span>
                 <input
                   id="auth-email"
                   name="email"
@@ -253,7 +256,7 @@ export function LoginScreen() {
                   )}
                 </div>
                 <div className="auth-input-wrap">
-                  <Lock size={16} className="auth-input-icon" aria-hidden="true" />
+                  <span className="material-symbols-outlined auth-input-icon" aria-hidden="true">lock</span>
                   <input
                     id="auth-password"
                     name="password"
@@ -270,7 +273,9 @@ export function LoginScreen() {
                     onClick={() => setShowPassword((prev) => !prev)}
                     aria-label={showPassword ? "Ocultar senha" : "Mostrar senha"}
                   >
-                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    <span className="material-symbols-outlined" aria-hidden="true">
+                      {showPassword ? "visibility_off" : "visibility"}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -280,7 +285,7 @@ export function LoginScreen() {
               <div className="auth-field">
                 <label htmlFor="auth-confirm-password">Confirmar senha</label>
                 <div className="auth-input-wrap">
-                  <Lock size={16} className="auth-input-icon" aria-hidden="true" />
+                  <span className="material-symbols-outlined auth-input-icon" aria-hidden="true">lock</span>
                   <input
                     id="auth-confirm-password"
                     name="confirmPassword"
@@ -305,7 +310,9 @@ export function LoginScreen() {
                       ? "Criar conta"
                       : "Enviar link de recuperação"}
               </span>
-              {busy !== "email" && <ArrowRight size={15} aria-hidden="true" />}
+              {busy !== "email" && (
+                <span className="material-symbols-outlined app-icon" aria-hidden="true">arrow_forward</span>
+              )}
             </button>
           </form>
 
@@ -335,6 +342,18 @@ export function LoginScreen() {
               </p>
             )}
           </footer>
+
+          <div className="auth-guest-section">
+            <button
+              type="button"
+              className="auth-guest-button"
+              onClick={onContinueLocal}
+              disabled={busy !== null}
+            >
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">hard_drive</span>
+              <span>Continuar sem login (salvar apenas neste navegador)</span>
+            </button>
+          </div>
         </div>
       </main>
     </div>

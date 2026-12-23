@@ -4,6 +4,8 @@ import type { SyncResolution } from "../lib/syncLogic";
 export interface FinancasCloudBridge {
   uid: string;
   email: string;
+  isLocalOnly?: boolean;
+  onRequestLogin?: () => void;
   seed: FinanceData;
   iconMarkup: (name: string) => string;
   fetchRemote: () => Promise<Record<string, unknown> | null>;
@@ -28,7 +30,7 @@ export interface FinancasCloudBridge {
     remoteClientUpdatedAt: number;
     remoteResetAt?: number;
   }) => SyncResolution;
-  onSyncState: (state: "syncing" | "synced" | "offline" | "error") => void;
+  onSyncState: (state: "syncing" | "synced" | "offline" | "error" | "local") => void;
 }
 
 import { mountFinancasApp as rawMountFinancasApp } from "./engine.js";
