@@ -240,11 +240,11 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       <dialog id="mini-invoice" aria-labelledby="mini-invoice-title" aria-describedby="mini-invoice-subtitle">
         <header className="modal-head">
           <div>
-            <h2 id="mini-invoice-title">Mini Fatura</h2>
+            <h2 id="mini-invoice-title">Resumo da fatura</h2>
             <p id="mini-invoice-subtitle"></p>
           </div>
           <form method="dialog">
-            <button className="modal-close" aria-label="Fechar mini fatura" autoFocus>
+            <button className="modal-close" aria-label="Fechar resumo da fatura" autoFocus>
               <span className="material-symbols-outlined app-icon" aria-hidden="true">close</span>
             </button>
           </form>
