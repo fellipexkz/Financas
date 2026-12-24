@@ -14,7 +14,13 @@ import {
   extractRemoteTimestampMs,
   hasFinancialDataContent,
   estimateUtf8Bytes,
-  ALLOWED_FINANCE_KEYS
+  ALLOWED_FINANCE_KEYS,
+  splitEvenlyCents,
+  validateExpenseSplit,
+  linkedReceivableIdsOf,
+  detectSyncConflict,
+  computeSnapshotSummary,
+  computeInvestmentDistribution
 } from "./syncLogic";
 
 test("integer-cent math avoids floating point drift", () => {
@@ -131,3 +137,218 @@ test("buildFirestoreFinancePayload strips undefined and enforces allowed schema 
   assert.equal(restored.transactions.length, 1);
   assert.equal(extractRemoteTimestampMs({ clientUpdatedAt: 1000, updatedAt: { toMillis: () => 2500 } }), 2500);
 });
+
+test("splitEvenlyCents distributes leftover cents cleanly", () => {
+  assert.deepEqual(splitEvenlyCents(10000, 3), [3334, 3333, 3333]);
+  assert.deepEqual(splitEvenlyCents(100, 3), [34, 33, 33]);
+  assert.deepEqual(splitEvenlyCents(5000, 2), [2500, 2500]);
+  assert.deepEqual(splitEvenlyCents(5000, 1), [5000]);
+  assert.deepEqual(splitEvenlyCents(0, 3), [0, 0, 0]);
+  assert.deepEqual(splitEvenlyCents(1000, 0), []);
+});
+
+test("validateExpenseSplit enforces exact integer-cent balance and debtor rules", () => {
+  const validWithPersonal = validateExpenseSplit({
+    totalCents: 10000,
+    personalCents: 3334,
+    debtors: [
+      { person: "Ana", amountCents: 3333 },
+      { person: "Bruno", amountCents: 3333 }
+    ]
+  });
+  assert.equal(validWithPersonal.valid, true);
+  assert.equal(validWithPersonal.diffCents, 0);
+  assert.equal(validWithPersonal.assignedCents, 10000);
+  assert.equal(validWithPersonal.debtorsTotalCents, 6666);
+
+  const validZeroPersonal = validateExpenseSplit({
+    totalCents: 9000,
+    personalCents: 0,
+    debtors: [
+      { person: "Ana", amountCents: 4000 },
+      { person: "Bruno", amountCents: 5000 }
+    ]
+  });
+  assert.equal(validZeroPersonal.valid, true);
+  assert.equal(validZeroPersonal.diffCents, 0);
+
+  const missingOneCent = validateExpenseSplit({
+    totalCents: 10000,
+    personalCents: 3333,
+    debtors: [
+      { person: "Ana", amountCents: 3333 },
+      { person: "Bruno", amountCents: 3333 }
+    ]
+  });
+  assert.equal(missingOneCent.valid, false);
+  assert.equal(missingOneCent.diffCents, 1);
+
+  const overflowOneCent = validateExpenseSplit({
+    totalCents: 10000,
+    personalCents: 3335,
+    debtors: [
+      { person: "Ana", amountCents: 3333 },
+      { person: "Bruno", amountCents: 3333 }
+    ]
+  });
+  assert.equal(overflowOneCent.valid, false);
+  assert.equal(overflowOneCent.diffCents, -1);
+
+  const duplicateName = validateExpenseSplit({
+    totalCents: 10000,
+    personalCents: 0,
+    debtors: [
+      { person: "Ana", amountCents: 5000 },
+      { person: "ana ", amountCents: 5000 }
+    ]
+  });
+  assert.equal(duplicateName.valid, false);
+  assert.match(duplicateName.error, /mais de uma vez/i);
+
+  const emptyName = validateExpenseSplit({
+    totalCents: 10000,
+    personalCents: 5000,
+    debtors: [{ person: "   ", amountCents: 5000 }]
+  });
+  assert.equal(emptyName.valid, false);
+
+  const zeroDebtorAmount = validateExpenseSplit({
+    totalCents: 10000,
+    personalCents: 10000,
+    debtors: [{ person: "Ana", amountCents: 0 }]
+  });
+  assert.equal(zeroDebtorAmount.valid, false);
+
+  const invalidPersonal = validateExpenseSplit({
+    totalCents: 10000,
+    personalCents: -100,
+    personalInvalid: true,
+    debtors: [{ person: "Ana", amountCents: 10000 }]
+  });
+  assert.equal(invalidPersonal.valid, false);
+
+  const noDebtors = validateExpenseSplit({
+    totalCents: 10000,
+    personalCents: 10000,
+    debtors: []
+  });
+  assert.equal(noDebtors.valid, false);
+});
+
+test("linkedReceivableIdsOf merges legacy single ID and multi ID arrays uniquely", () => {
+  assert.deepEqual(
+    linkedReceivableIdsOf({ linkedReceivableId: "r1", linkedReceivableIds: ["r1", "r2", ""] }),
+    ["r1", "r2"]
+  );
+  assert.deepEqual(linkedReceivableIdsOf({ linkedReceivableId: "r3" }), ["r3"]);
+  assert.deepEqual(linkedReceivableIdsOf(null), []);
+});
+
+test("detectSyncConflict distinguishes auto-update from real two-sided conflict", () => {
+  // No pending local changes + newer cloud => silent auto-update
+  assert.equal(
+    detectSyncConflict({
+      localExists: true,
+      localHasData: true,
+      localDirty: false,
+      localUpdatedAt: 1000,
+      lastSyncedRemoteStamp: 1000,
+      remoteExists: true,
+      remoteHasData: true,
+      remoteStamp: 2000
+    }).action,
+    "apply-remote"
+  );
+
+  // Pending local changes + cloud unchanged since last sync => safe push
+  assert.equal(
+    detectSyncConflict({
+      localExists: true,
+      localHasData: true,
+      localDirty: true,
+      localUpdatedAt: 3000,
+      lastSyncedRemoteStamp: 1000,
+      remoteExists: true,
+      remoteHasData: true,
+      remoteStamp: 1000
+    }).action,
+    "push-local"
+  );
+
+  // Pending local changes + cloud ALSO changed since last sync => real conflict modal
+  assert.equal(
+    detectSyncConflict({
+      localExists: true,
+      localHasData: true,
+      localDirty: true,
+      localUpdatedAt: 3000,
+      lastSyncedRemoteStamp: 1000,
+      remoteExists: true,
+      remoteHasData: true,
+      remoteStamp: 2500
+    }).action,
+    "conflict"
+  );
+});
+
+test("computeSnapshotSummary returns net worth in cents, count, and top 3 items", () => {
+  const sample = {
+    bankAccounts: [{ amount: 1500.5 }],
+    balances: [{ id: "wallet", amount: 100.25 }],
+    investmentAccounts: [
+      { currentValue: 400, linkedBalanceId: "" },
+      { currentValue: 999, linkedBalanceId: "cofrinho" }
+    ],
+    transactions: [
+      { date: "2026-12-20", description: "Mercado", amount: 120, type: "expense" },
+      { date: "2026-12-22", description: "Salário", amount: 5000, type: "income" }
+    ],
+    activityLog: [
+      { name: "Item 1", action: "Adicionado", detail: "R$ 10,00", at: "2026-12-24T10:00:00.000Z" },
+      { name: "Item 2", action: "Atualizado", detail: "R$ 20,00", at: "2026-12-24T09:00:00.000Z" },
+      { name: "Item 3", action: "Excluído", detail: "R$ 30,00", at: "2026-12-24T08:00:00.000Z" },
+      { name: "Item 4", action: "Adicionado", detail: "R$ 40,00", at: "2026-12-24T07:00:00.000Z" }
+    ]
+  } as any;
+
+  const summary = computeSnapshotSummary(sample, 1700000000000);
+  assert.equal(summary.netWorthCents, 200075);
+  assert.equal(summary.transactionCount, 2);
+  assert.equal(summary.recentItems.length, 3);
+  assert.equal(summary.recentItems[0].title, "Item 1");
+});
+
+test("computeInvestmentDistribution aggregates values in integer cents and sorts descending", () => {
+  const assets = [
+    { institution: "Nubank", type: "Reserva", currentValue: 300 },
+    { institution: "Itaú", type: "Renda fixa", currentValue: 500 },
+    { institution: "Nubank", type: "Renda fixa", currentValue: 200 },
+    { institution: "99", type: "Outro", currentValue: 0 }
+  ];
+
+  const byInst = computeInvestmentDistribution(
+    assets,
+    "institution",
+    (item) => item.institution || "Sem banco",
+    (item) => toCents(item.currentValue)
+  );
+  assert.equal(byInst.totalCents, 100000);
+  assert.equal(byInst.slices.length, 2);
+  assert.equal(byInst.slices[0].label, "Itaú");
+  assert.equal(byInst.slices[0].valueCents, 50000);
+  assert.equal(byInst.slices[0].percent, 50);
+  assert.equal(byInst.slices[1].label, "Nubank");
+  assert.equal(byInst.slices[1].valueCents, 50000);
+
+  const byCat = computeInvestmentDistribution(
+    assets,
+    "category",
+    (item) => item.type || "Investimento",
+    (item) => toCents(item.currentValue)
+  );
+  assert.equal(byCat.slices[0].label, "Renda fixa");
+  assert.equal(byCat.slices[0].valueCents, 70000);
+  assert.equal(byCat.slices[0].percent, 70);
+});
+
+

@@ -1,21 +1,35 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import {
-  fetchFinanceDocument,
+  fetchFinanceDocumentFromServer,
   saveFinanceDocument,
   signOutUser,
   subscribeFinanceDocument,
   testConnection
 } from "../lib/firebase";
 import {
+  computeInvestmentDistribution,
+  computeSnapshotSummary,
+  detectSyncConflict,
   extractFinanceDataFromRemote,
   extractRemoteTimestampMs,
+  fromCents,
   hasFinancialDataContent,
-  resolveSyncConflict
+  linkedReceivableIdsOf,
+  resolveSyncConflict,
+  splitEvenlyCents,
+  validateExpenseSplit,
+  type SyncConflictInfo,
+  type SyncSnapshotSummary,
+  type SyncStatusKind
 } from "../lib/syncLogic";
 import { FINANCAS_SEED } from "../legacy/data";
 import { materialIconMarkup } from "../lib/icons";
-import { mountFinancasApp, type FinancasCloudBridge } from "../legacy/mountEngine";
+import {
+  mountFinancasApp,
+  type FinancasCloudBridge,
+  type SyncActionsController
+} from "../legacy/mountEngine";
 
 interface Props {
   mode: "cloud" | "guest";
@@ -23,15 +37,139 @@ interface Props {
   onRequestLogin?: () => void;
 }
 
-type SyncState = "syncing" | "synced" | "offline" | "error" | "local";
+const BRL = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
+const SYNC_DATE_TIME = new Intl.DateTimeFormat("pt-BR", {
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit"
+});
+
+function formatSyncTimestamp(ms: number): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return "Ainda não sincronizado";
+  return SYNC_DATE_TIME.format(new Date(ms));
+}
+
+function syncMetaFor(state: SyncStatusKind): {
+  icon: string;
+  label: string;
+  detail: string;
+} {
+  switch (state) {
+    case "synced":
+      return {
+        icon: "cloud_done",
+        label: "Sincronizado",
+        detail: "Seus dados estão atualizados na nuvem e em cache neste navegador."
+      };
+    case "syncing":
+      return {
+        icon: "sync",
+        label: "Sincronizando…",
+        detail: "Verificando e enviando alterações para o servidor."
+      };
+    case "conflict":
+      return {
+        icon: "warning",
+        label: "Conflito detectado",
+        detail: "Há alterações pendentes neste aparelho e também na nuvem. Escolha qual versão manter."
+      };
+    case "offline":
+      return {
+        icon: "cloud_off",
+        label: "Offline / Pendente",
+        detail: "Alterações salvas localmente aguardando conexão com a nuvem."
+      };
+    case "error":
+      return {
+        icon: "cloud_off",
+        label: "Pendente",
+        detail: "Não foi possível concluir a sincronização agora. Tente novamente."
+      };
+    case "local":
+    default:
+      return {
+        icon: "hard_drive",
+        label: "Modo local",
+        detail: "Dados salvos exclusivamente neste navegador."
+      };
+  }
+}
+
+function ConflictSnapshotCard({
+  title,
+  badge,
+  iconName,
+  snapshot,
+  tone
+}: {
+  title: string;
+  badge: string;
+  iconName: string;
+  snapshot: SyncSnapshotSummary;
+  tone: "local" | "remote";
+}) {
+  return (
+    <section className={`conflict-side-card is-${tone}`}>
+      <header className="conflict-side-head">
+        <div className="conflict-side-title">
+          <span className="material-symbols-outlined" aria-hidden="true">{iconName}</span>
+          <strong>{title}</strong>
+        </div>
+        <span className="conflict-side-badge">{badge}</span>
+      </header>
+      <div className="conflict-side-time">
+        <span>Última alteração</span>
+        <strong>{formatSyncTimestamp(snapshot.updatedAtMs)}</strong>
+      </div>
+      <div className="conflict-metrics">
+        <div>
+          <span>Saldo total</span>
+          <strong>{BRL.format(fromCents(snapshot.netWorthCents))}</strong>
+        </div>
+        <div>
+          <span>Lançamentos</span>
+          <strong>{snapshot.transactionCount}</strong>
+        </div>
+      </div>
+      <div className="conflict-recent">
+        <span className="conflict-recent-label">Últimos 3 itens alterados</span>
+        {snapshot.recentItems.length ? (
+          <ul>
+            {snapshot.recentItems.map((item, idx) => (
+              <li key={`${tone}-${idx}-${item.title}`}>
+                <div>
+                  <strong>{item.title}</strong>
+                  <small>{item.subtitle}</small>
+                </div>
+                {item.valueLabel ? <time>{item.valueLabel}</time> : null}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="conflict-empty-recent">Nenhum item recente registrado.</p>
+        )}
+      </div>
+    </section>
+  );
+}
 
 export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) {
   const isGuest = mode === "guest" || !user;
   const effectiveUid = isGuest ? "guest" : user.uid;
   const effectiveEmail = isGuest ? "" : user.email || "";
 
-  const [syncState, setSyncState] = useState<SyncState>(isGuest ? "local" : "syncing");
+  const [syncState, setSyncState] = useState<SyncStatusKind>(isGuest ? "local" : "syncing");
+  const [lastSyncedAtMs, setLastSyncedAtMs] = useState<number>(0);
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [conflict, setConflict] = useState<SyncConflictInfo | null>(null);
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
+  const [resolving, setResolving] = useState<"" | "cloud" | "local">("");
   const [signingOut, setSigningOut] = useState(false);
+
+  const actionsRef = useRef<SyncActionsController | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const initials = isGuest
     ? "L"
@@ -53,7 +191,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       iconMarkup: materialIconMarkup,
       fetchRemote: isGuest
         ? async () => null
-        : () => fetchFinanceDocument(effectiveUid),
+        : () => fetchFinanceDocumentFromServer(effectiveUid),
       saveRemote: isGuest
         ? async () => {}
         : (data, clientUpdatedAt, options) =>
@@ -65,16 +203,55 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       extractRemoteTimestampMs,
       hasFinancialDataContent,
       resolveSyncConflict,
-      onSyncState: (state) => setSyncState(state)
+      detectSyncConflict,
+      computeSnapshotSummary,
+      computeInvestmentDistribution,
+      splitEvenlyCents,
+      validateExpenseSplit,
+      linkedReceivableIdsOf,
+      onSyncState: (state, _detail, syncedAt) => {
+        setSyncState(state);
+        if (typeof syncedAt === "number" && syncedAt > 0) {
+          setLastSyncedAtMs(syncedAt);
+        }
+      },
+      onConflictChange: (nextConflict) => {
+        setConflict(nextConflict);
+        setConflictModalOpen(Boolean(nextConflict));
+        if (!nextConflict) setResolving("");
+      },
+      onRegisterSyncActions: (actions) => {
+        actionsRef.current = actions;
+      }
     };
 
     const cleanup = mountFinancasApp(bridge);
     return () => {
+      actionsRef.current = null;
       cleanup();
     };
   }, [effectiveUid, effectiveEmail, isGuest, onRequestLogin]);
 
+  useEffect(() => {
+    if (!popoverOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
+        setPopoverOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPopoverOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [popoverOpen]);
+
   const handleSignOut = async () => {
+    setPopoverOpen(false);
     if (isGuest) {
       onRequestLogin?.();
       return;
@@ -86,6 +263,40 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       setSigningOut(false);
     }
   };
+
+  const handleSyncNow = async () => {
+    if (isGuest || !actionsRef.current) return;
+    await actionsRef.current.syncNow();
+  };
+
+  const handleUseCloud = async () => {
+    if (!actionsRef.current || resolving) return;
+    setResolving("cloud");
+    try {
+      await actionsRef.current.useCloudVersion();
+    } finally {
+      setResolving("");
+    }
+  };
+
+  const handleUseLocal = async () => {
+    if (!actionsRef.current || resolving) return;
+    setResolving("local");
+    try {
+      await actionsRef.current.useLocalVersion();
+    } finally {
+      setResolving("");
+    }
+  };
+
+  const handleDownloadBackup = () => {
+    actionsRef.current?.downloadLocalBackup();
+  };
+
+  const meta = syncMetaFor(syncState);
+  const displayName = isGuest
+    ? "Modo local"
+    : user?.displayName || effectiveEmail.split("@")[0] || "Conta";
 
   return (
     <>
@@ -133,8 +344,80 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
             </button>
           </nav>
 
-          <div className="sidebar-bottom">
-            <div className="sidebar-account">
+          <div className="sidebar-bottom" ref={popoverRef}>
+            {popoverOpen && (
+              <div className="profile-sync-popover sidebar-sync-popover" role="dialog" aria-label="Menu da conta e sincronização">
+                <div className="sync-popover-user">
+                  <strong>{displayName}</strong>
+                  <small>{isGuest ? "Dados locais · Este navegador" : effectiveEmail}</small>
+                </div>
+
+                <div className={`sync-popover-status is-${syncState}`}>
+                  <span className={`material-symbols-outlined ${syncState === "syncing" ? "sync-spin" : ""}`} aria-hidden="true">
+                    {meta.icon}
+                  </span>
+                  <div>
+                    <strong>{meta.label}</strong>
+                    <p>{meta.detail}</p>
+                  </div>
+                </div>
+
+                {!isGuest && (
+                  <div className="sync-popover-time">
+                    <span>Última sincronização</span>
+                    <strong>{formatSyncTimestamp(lastSyncedAtMs)}</strong>
+                  </div>
+                )}
+
+                <div className="sync-popover-actions">
+                  {conflict && !isGuest ? (
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      onClick={() => {
+                        setPopoverOpen(false);
+                        setConflictModalOpen(true);
+                      }}
+                    >
+                      <span className="material-symbols-outlined" aria-hidden="true">warning</span>
+                      <span>Resolver conflito</span>
+                    </button>
+                  ) : !isGuest ? (
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      onClick={handleSyncNow}
+                      disabled={syncState === "syncing"}
+                    >
+                      <span className={`material-symbols-outlined ${syncState === "syncing" ? "sync-spin" : ""}`} aria-hidden="true">sync</span>
+                      <span>Sincronizar agora</span>
+                    </button>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    className="button button-light"
+                    onClick={handleSignOut}
+                    disabled={signingOut}
+                  >
+                    <span className="material-symbols-outlined" aria-hidden="true">
+                      {isGuest ? "login" : "logout"}
+                    </span>
+                    <span>{isGuest ? "Fazer login / Nuvem" : "Sair da conta"}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              className={`sidebar-account sidebar-account-trigger is-${syncState} ${popoverOpen ? "is-open" : ""}`}
+              onClick={() => setPopoverOpen((prev) => !prev)}
+              aria-expanded={popoverOpen}
+              aria-haspopup="dialog"
+              aria-label={`Conta e sincronização: ${displayName}, ${meta.label}`}
+              title={`${displayName} · ${isGuest ? "Neste navegador" : effectiveEmail}`}
+            >
               <span className="sidebar-account-avatar" aria-hidden="true">
                 {isGuest ? (
                   <span className="material-symbols-outlined" aria-hidden="true">hard_drive</span>
@@ -144,38 +427,24 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
                   initials
                 )}
               </span>
-              <div className="sidebar-account-copy">
-                <strong title={isGuest ? "Modo local" : user?.displayName || effectiveEmail || "Usuário"}>
-                  {isGuest
-                    ? "Modo local"
-                    : user?.displayName || effectiveEmail.split("@")[0] || "Conta"}
-                </strong>
-                <small title={isGuest ? "Salvo apenas neste navegador" : effectiveEmail}>
-                  {isGuest ? "Neste navegador" : effectiveEmail}
-                </small>
-              </div>
-              <button
-                type="button"
-                className="sidebar-logout-btn"
-                onClick={handleSignOut}
-                disabled={signingOut}
-                aria-label={isGuest ? "Fazer login / Sincronizar na nuvem" : "Sair da conta"}
-                title={isGuest ? "Fazer login / Sincronizar na nuvem" : "Sair da conta"}
-              >
-                {isGuest ? (
-                  <span className="material-symbols-outlined" aria-hidden="true">login</span>
-                ) : (
-                  <span className="material-symbols-outlined" aria-hidden="true">logout</span>
-                )}
-              </button>
-            </div>
-
-            <div className="sync-status">
-              <span className={`sync-dot sync-${syncState}`} aria-hidden="true"></span>
-              <span id="save-status">
-                {isGuest ? "Modo local · Este navegador" : "Sincronizando…"}
+              <span className="sidebar-account-copy">
+                <strong>{displayName}</strong>
+                <span className={`sidebar-account-status is-${syncState}`}>
+                  {!isGuest && (
+                    <span
+                      className={`material-symbols-outlined ${syncState === "syncing" ? "sync-spin" : ""}`}
+                      aria-hidden="true"
+                    >
+                      {meta.icon}
+                    </span>
+                  )}
+                  <span>{isGuest ? "Neste navegador" : meta.label}</span>
+                </span>
               </span>
-            </div>
+              <span className="sidebar-account-chevron" aria-hidden="true">
+                <span className="material-symbols-outlined">more_vert</span>
+              </span>
+            </button>
           </div>
         </aside>
 
@@ -228,13 +497,82 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
           <main id="main-content" className="workspace-content" tabIndex={-1}>
             <div className="empty-inline">Carregando seus dados financeiros…</div>
           </main>
-          <footer className="page-footer">
-            {isGuest
-              ? "Dados salvos exclusivamente neste navegador (modo local). Exporte um backup JSON quando desejar."
-              : "Dados sincronizados na nuvem com cache local rápido neste navegador."}
-          </footer>
         </div>
       </div>
+
+      {conflict && conflictModalOpen && (
+        <div className="modal-backdrop conflict-modal-backdrop">
+          <section
+            className="modal conflict-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="conflict-modal-title"
+          >
+            <div className="modal-head">
+              <div className="conflict-modal-heading">
+                <span className="conflict-modal-icon" aria-hidden="true">
+                  <span className="material-symbols-outlined">warning</span>
+                </span>
+                <div>
+                  <h2 id="conflict-modal-title">Conflito de sincronização detectado</h2>
+                  <p>Existem alterações pendentes neste aparelho e também uma versão mais recente na nuvem. Nenhuma gravação automática foi feita.</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="conflict-modal-body">
+              <div className="conflict-compare-grid">
+                <ConflictSnapshotCard
+                  title="Este Dispositivo"
+                  badge="Local pendente"
+                  iconName="devices"
+                  snapshot={conflict.local}
+                  tone="local"
+                />
+                <ConflictSnapshotCard
+                  title="Nuvem"
+                  badge="Servidor"
+                  iconName="cloud"
+                  snapshot={conflict.remote}
+                  tone="remote"
+                />
+              </div>
+            </div>
+
+            <div className="conflict-modal-actions">
+              <button
+                type="button"
+                className="button button-light"
+                onClick={handleDownloadBackup}
+                disabled={Boolean(resolving)}
+              >
+                <span className="material-symbols-outlined" aria-hidden="true">download</span>
+                <span>Baixar backup local (.json)</span>
+              </button>
+              <div className="conflict-primary-choices">
+                <button
+                  type="button"
+                  className="button button-light"
+                  onClick={handleUseLocal}
+                  disabled={Boolean(resolving)}
+                >
+                  <span className="material-symbols-outlined" aria-hidden="true">cloud_upload</span>
+                  <span>{resolving === "local" ? "Enviando…" : "Manter versão deste dispositivo"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="button button-primary"
+                  onClick={handleUseCloud}
+                  disabled={Boolean(resolving)}
+                >
+                  <span className="material-symbols-outlined" aria-hidden="true">cloud_download</span>
+                  <span>{resolving === "cloud" ? "Aplicando…" : "Usar versão da Nuvem"}</span>
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
 
       <div id="modal-root"></div>
       <dialog id="mini-invoice" aria-labelledby="mini-invoice-title" aria-describedby="mini-invoice-subtitle">

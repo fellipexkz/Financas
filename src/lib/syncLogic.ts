@@ -96,6 +96,136 @@ export function cardInvoiceCycle(
   return { closingDate, dueDate: dueAt(cycleOffset), projected: cycleOffset !== 0 };
 }
 
+export interface ExpenseSplitDebtorInput {
+  person: string;
+  amountCents: number;
+  invalidAmount?: boolean;
+}
+
+export interface ExpenseSplitNormalizedDebtor {
+  person: string;
+  amountCents: number;
+}
+
+export interface ExpenseSplitValidationResult {
+  valid: boolean;
+  totalCents: number;
+  personalCents: number;
+  debtorsTotalCents: number;
+  assignedCents: number;
+  diffCents: number;
+  error: string;
+  normalizedDebtors: ExpenseSplitNormalizedDebtor[];
+}
+
+/** Splits an integer-cent total evenly across `count` slots, distributing leftover cents to the first slots. */
+export function splitEvenlyCents(totalCents: number, count: number): number[] {
+  const safeCount = Math.max(0, Math.floor(Number(count) || 0));
+  if (safeCount === 0) return [];
+  const safeTotal = Math.round(Number(totalCents));
+  if (!Number.isFinite(safeTotal) || safeTotal <= 0) return Array(safeCount).fill(0);
+  const base = Math.floor(safeTotal / safeCount);
+  const remainder = safeTotal - base * safeCount;
+  return Array.from({ length: safeCount }, (_, index) => base + (index < remainder ? 1 : 0));
+}
+
+/** Strictly validates a shared expense split using integer cents (exact match required). */
+export function validateExpenseSplit(params: {
+  totalCents: number;
+  personalCents: number;
+  personalInvalid?: boolean;
+  debtors: ExpenseSplitDebtorInput[];
+}): ExpenseSplitValidationResult {
+  const rawTotal = Number(params.totalCents);
+  const totalCents = Number.isFinite(rawTotal) && Number.isInteger(rawTotal) ? rawTotal : 0;
+  const rawPersonal = Number(params.personalCents);
+  const personalCents =
+    !params.personalInvalid && Number.isFinite(rawPersonal) && Number.isInteger(rawPersonal)
+      ? rawPersonal
+      : 0;
+  const debtors = Array.isArray(params.debtors) ? params.debtors : [];
+
+  let debtorsTotalCents = 0;
+  const normalizedDebtors: ExpenseSplitNormalizedDebtor[] = [];
+  const seenNames = new Set<string>();
+  let firstError = "";
+
+  for (const row of debtors) {
+    const person = String(row?.person || "").trim();
+    const rawAmount = Number(row?.amountCents);
+    const amountValid = !row?.invalidAmount && Number.isFinite(rawAmount) && Number.isInteger(rawAmount) && rawAmount > 0;
+    const safeAmount = !row?.invalidAmount && Number.isFinite(rawAmount) && Number.isInteger(rawAmount) && rawAmount > 0
+      ? rawAmount
+      : 0;
+    debtorsTotalCents += safeAmount;
+    normalizedDebtors.push({ person, amountCents: safeAmount });
+
+    if (!firstError) {
+      if (!person) {
+        firstError = "Informe o nome de todos os devedores.";
+      } else {
+        const key = person.toLocaleLowerCase("pt-BR");
+        if (seenNames.has(key)) {
+          firstError = `O devedor “${person}” foi adicionado mais de uma vez.`;
+        } else {
+          seenNames.add(key);
+        }
+      }
+      if (!firstError && !amountValid) {
+        firstError = `Informe um valor maior que zero para ${person}.`;
+      }
+    } else if (person) {
+      seenNames.add(person.toLocaleLowerCase("pt-BR"));
+    }
+  }
+
+  const assignedCents = personalCents + debtorsTotalCents;
+  const diffCents = totalCents - assignedCents;
+
+  let error = "";
+  if (!Number.isFinite(rawTotal) || !Number.isInteger(rawTotal) || totalCents <= 0) {
+    error = "Informe um valor total maior que zero.";
+  } else if (params.personalInvalid || !Number.isFinite(rawPersonal) || !Number.isInteger(rawPersonal) || rawPersonal < 0) {
+    error = "Sua parte deve ser um valor válido maior ou igual a zero.";
+  } else if (debtors.length === 0) {
+    error = "Adicione pelo menos um devedor.";
+  } else if (firstError) {
+    error = firstError;
+  } else if (diffCents > 0) {
+    error = "A soma ainda não bate com o valor total.";
+  } else if (diffCents < 0) {
+    error = "A soma ultrapassa o valor total da despesa.";
+  }
+
+  return {
+    valid: !error,
+    totalCents,
+    personalCents,
+    debtorsTotalCents,
+    assignedCents,
+    diffCents,
+    error,
+    normalizedDebtors
+  };
+}
+
+/** Collects deduplicated linked receivable IDs across both legacy single-ID and multi-ID transactions. */
+export function linkedReceivableIdsOf(
+  item: { linkedReceivableId?: string; linkedReceivableIds?: string[] } | null | undefined
+): string[] {
+  if (!item) return [];
+  const ids: string[] = [];
+  const push = (value: unknown) => {
+    const clean = String(value || "").trim();
+    if (clean && !ids.includes(clean)) ids.push(clean);
+  };
+  if (Array.isArray(item.linkedReceivableIds)) {
+    item.linkedReceivableIds.forEach(push);
+  }
+  push(item.linkedReceivableId);
+  return ids;
+}
+
 export function hasFinancialDataContent(source: Partial<FinanceData> | null | undefined): boolean {
   if (!source) return false;
   const collections: (keyof FinanceData)[] = [
@@ -360,3 +490,253 @@ export function extractFinanceDataFromRemote(remote: Record<string, unknown>): F
   }
   return JSON.parse(JSON.stringify(copy)) as FinanceData;
 }
+
+export type SyncStatusKind = "syncing" | "synced" | "offline" | "error" | "local" | "conflict";
+
+export type InitialSyncDecision =
+  | { action: "apply-remote"; reason: string; remoteStamp: number }
+  | { action: "push-local"; reason: string; localStamp: number }
+  | { action: "conflict"; reason: string; remoteStamp: number; localStamp: number }
+  | { action: "onboarding"; reason: string }
+  | { action: "noop"; reason: string };
+
+/**
+ * Classifies cloud vs local reconciliation with dirty-state awareness.
+ * Auto-updates when there are no pending local edits; raises a real conflict only
+ * when BOTH the device has unsynced local changes AND the cloud document diverged.
+ */
+export function detectSyncConflict(params: {
+  localExists: boolean;
+  localHasData: boolean;
+  localDirty: boolean;
+  localUpdatedAt: number;
+  lastSyncedRemoteStamp: number;
+  remoteExists: boolean;
+  remoteHasData: boolean;
+  remoteStamp: number;
+  remoteResetAt?: number;
+}): InitialSyncDecision {
+  const {
+    localExists,
+    localHasData,
+    localDirty,
+    localUpdatedAt,
+    lastSyncedRemoteStamp,
+    remoteExists,
+    remoteHasData,
+    remoteStamp,
+    remoteResetAt = 0
+  } = params;
+
+  if (!remoteExists) {
+    if (localExists && localHasData) {
+      return { action: "push-local", reason: "local-has-data-remote-empty", localStamp: localUpdatedAt };
+    }
+    return { action: "onboarding", reason: "first-login-empty-cloud" };
+  }
+
+  // Case 1: No unsynced local edits -> server wins automatically whenever newer or local is empty.
+  if (!localDirty) {
+    if (remoteResetAt > 0 && remoteResetAt > localUpdatedAt) {
+      return { action: "apply-remote", reason: "remote-reset-newer", remoteStamp };
+    }
+    if (remoteStamp > localUpdatedAt) {
+      return { action: "apply-remote", reason: "remote-newer-clean-local", remoteStamp };
+    }
+    if (!localHasData && remoteHasData) {
+      return { action: "apply-remote", reason: "hydrate-empty-local", remoteStamp };
+    }
+    if (!remoteHasData && !localHasData) {
+      return { action: "onboarding", reason: "both-empty" };
+    }
+    return { action: "noop", reason: "in-sync" };
+  }
+
+  // Case 2: Local device has unsynced edits.
+  if (!remoteHasData && localHasData) {
+    return { action: "push-local", reason: "local-dirty-remote-empty", localStamp: localUpdatedAt };
+  }
+
+  if (localHasData && remoteHasData) {
+    const cloudChangedSinceLastSync =
+      lastSyncedRemoteStamp > 0
+        ? remoteStamp > lastSyncedRemoteStamp
+        : remoteStamp > 0 && remoteStamp !== localUpdatedAt;
+
+    if (cloudChangedSinceLastSync) {
+      return { action: "conflict", reason: "both-sides-changed", remoteStamp, localStamp: localUpdatedAt };
+    }
+    return { action: "push-local", reason: "only-local-changed", localStamp: localUpdatedAt };
+  }
+
+  if (remoteResetAt > 0 && remoteResetAt > localUpdatedAt) {
+    return { action: "apply-remote", reason: "remote-reset-newer", remoteStamp };
+  }
+
+  return { action: "push-local", reason: "local-dirty-push", localStamp: localUpdatedAt };
+}
+
+export interface ConflictRecentItem {
+  title: string;
+  subtitle: string;
+  valueLabel: string;
+}
+
+export interface SyncSnapshotSummary {
+  updatedAtMs: number;
+  netWorthCents: number;
+  transactionCount: number;
+  recentItems: ConflictRecentItem[];
+}
+
+export interface SyncConflictInfo {
+  local: SyncSnapshotSummary;
+  remote: SyncSnapshotSummary;
+  detectedAtMs: number;
+}
+
+const BRL_FORMATTER = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
+
+function computeNetWorthCents(source: Partial<FinanceData> | null | undefined): number {
+  if (!source) return 0;
+  const bankTotal = (Array.isArray(source.bankAccounts) ? source.bankAccounts : []).reduce(
+    (sum, item: any) => sum + toCents(item?.amount || 0),
+    0
+  );
+  const balanceTotal = (Array.isArray(source.balances) ? source.balances : []).reduce(
+    (sum, item: any) => sum + toCents(item?.amount || 0),
+    0
+  );
+  const unlinkedInvestments = (Array.isArray(source.investmentAccounts) ? source.investmentAccounts : []).reduce(
+    (sum, item: any) => {
+      if (item?.linkedBalanceId) return sum;
+      const cents =
+        item?.currentValueCents != null
+          ? Number(item.currentValueCents)
+          : toCents(item?.currentValue ?? item?.amount ?? 0);
+      return sum + (Number.isFinite(cents) ? cents : 0);
+    },
+    0
+  );
+  return bankTotal + balanceTotal + unlinkedInvestments;
+}
+
+/** Extracts a concise side-by-side summary for the conflict resolution modal. */
+export function computeSnapshotSummary(
+  source: Partial<FinanceData> | null | undefined,
+  updatedAtMs: number
+): SyncSnapshotSummary {
+  const transactions = Array.isArray(source?.transactions) ? (source!.transactions as any[]) : [];
+  const activity = Array.isArray(source?.activityLog) ? (source!.activityLog as any[]) : [];
+  const recentItems: ConflictRecentItem[] = [];
+
+  if (activity.length > 0) {
+    for (const entry of activity.slice(0, 3)) {
+      const title = String(entry?.name || entry?.entity || "Alteração").trim();
+      const action = String(entry?.action || "Atualizado").trim();
+      const detail = String(entry?.detail || "").trim();
+      recentItems.push({
+        title,
+        subtitle: detail ? `${action} · ${detail}` : action,
+        valueLabel: entry?.at
+          ? new Intl.DateTimeFormat("pt-BR", {
+              day: "2-digit",
+              month: "2-digit",
+              hour: "2-digit",
+              minute: "2-digit"
+            }).format(new Date(entry.at))
+          : ""
+      });
+    }
+  } else {
+    const sorted = [...transactions]
+      .sort((a, b) => String(b?.date || "").localeCompare(String(a?.date || "")))
+      .slice(0, 3);
+    for (const txn of sorted) {
+      const amountCents = toCents(txn?.amount || 0);
+      recentItems.push({
+        title: String(txn?.description || "Lançamento").trim(),
+        subtitle: String(txn?.date || "").split("-").reverse().join("/") || "Sem data",
+        valueLabel: `${txn?.type === "income" ? "+" : "−"}${BRL_FORMATTER.format(fromCents(amountCents))}`
+      });
+    }
+  }
+
+  return {
+    updatedAtMs: Math.max(0, Number(updatedAtMs) || 0),
+    netWorthCents: computeNetWorthCents(source),
+    transactionCount: transactions.length,
+    recentItems
+  };
+}
+
+export const INVESTMENT_DONUT_PALETTE = [
+  "#287b70",
+  "#4f86c6",
+  "#e28a72",
+  "#8e7cc3",
+  "#d4a24c",
+  "#5aa99f",
+  "#c96d78",
+  "#6e94b8"
+] as const;
+
+export interface InvestmentDistributionSlice {
+  key: string;
+  label: string;
+  valueCents: number;
+  count: number;
+  percent: number;
+  color: string;
+}
+
+export interface InvestmentDistributionResult {
+  mode: "institution" | "category";
+  totalCents: number;
+  slices: InvestmentDistributionSlice[];
+}
+
+/** Groups positive investment balances by institution or asset category using exact integer cents. */
+export function computeInvestmentDistribution(
+  assets: Array<{
+    institutionId?: string;
+    institution?: string;
+    type?: string;
+    currentValue?: number;
+    currentValueCents?: number;
+    amount?: number;
+    linkedBalanceId?: string;
+  }>,
+  mode: "institution" | "category",
+  resolveLabel: (asset: any) => string,
+  resolveValueCents: (asset: any) => number
+): InvestmentDistributionResult {
+  const buckets = new Map<string, { label: string; valueCents: number; count: number }>();
+  let totalCents = 0;
+
+  for (const asset of Array.isArray(assets) ? assets : []) {
+    const rawCents = Math.round(Number(resolveValueCents(asset) || 0));
+    if (!Number.isFinite(rawCents) || rawCents <= 0) continue;
+    const label = String(resolveLabel(asset) || "").trim() || (mode === "institution" ? "Sem instituição" : "Outro");
+    const key = label.toLocaleLowerCase("pt-BR");
+    const current = buckets.get(key) || { label, valueCents: 0, count: 0 };
+    current.valueCents += rawCents;
+    current.count += 1;
+    buckets.set(key, current);
+    totalCents += rawCents;
+  }
+
+  const slices = [...buckets.entries()]
+    .sort((a, b) => b[1].valueCents - a[1].valueCents || a[1].label.localeCompare(b[1].label, "pt-BR"))
+    .map(([key, entry], index) => ({
+      key,
+      label: entry.label,
+      valueCents: entry.valueCents,
+      count: entry.count,
+      percent: totalCents > 0 ? (entry.valueCents / totalCents) * 100 : 0,
+      color: INVESTMENT_DONUT_PALETTE[index % INVESTMENT_DONUT_PALETTE.length]
+    }));
+
+  return { mode, totalCents, slices };
+}
+

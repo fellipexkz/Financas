@@ -149,6 +149,18 @@ export async function fetchFinanceDocument(
   }
 }
 
+export async function fetchFinanceDocumentFromServer(
+  uid: string
+): Promise<Record<string, unknown> | null> {
+  const path = financeDocPath(uid);
+  try {
+    const snap = await getDocFromServer(financeDocRef(uid));
+    return snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
 export async function saveFinanceDocument(
   uid: string,
   source: FinanceData,
@@ -199,16 +211,22 @@ export async function saveFinanceDocument(
 
 export function subscribeFinanceDocument(
   uid: string,
-  onData: (remote: Record<string, unknown> | null, hasPendingWrites: boolean) => void,
+  onData: (
+    remote: Record<string, unknown> | null,
+    hasPendingWrites: boolean,
+    fromCache: boolean
+  ) => void,
   onError: (error: unknown) => void
 ): Unsubscribe {
   const path = financeDocPath(uid);
   return onSnapshot(
     financeDocRef(uid),
+    { includeMetadataChanges: true },
     (snapshot) => {
       onData(
         snapshot.exists() ? (snapshot.data() as Record<string, unknown>) : null,
-        snapshot.metadata.hasPendingWrites
+        snapshot.metadata.hasPendingWrites,
+        snapshot.metadata.fromCache
       );
     },
     (error) => {

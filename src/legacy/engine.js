@@ -5,6 +5,9 @@ export function mountFinancasApp(cloudBridge) {
   const isLocalOnly = Boolean(cloudBridge.isLocalOnly);
   const STORAGE_KEY = "financas-pessoais-v1:" + uid;
   const CATEGORY_MIGRATION_BACKUP_KEY = "financas-category-migration-backup-v1:" + uid;
+  const DIRTY_STORAGE_KEY = "financas-dirty-v1:" + uid;
+  const LAST_REMOTE_STAMP_KEY = "financas-last-remote-stamp-v1:" + uid;
+  const LAST_SYNC_AT_KEY = "financas-last-sync-at-v1:" + uid;
   const DATABASE_NAME = "financas-pessoais";
   const DATABASE_STORE = "app-state";
   const DATABASE_KEY = "principal:" + uid;
@@ -15,6 +18,16 @@ export function mountFinancasApp(cloudBridge) {
   let unsubscribeRemote = null;
   let remoteDocExists = false;
   let localResetTimestamp = 0;
+  let cloudWriteGateOpen = isLocalOnly;
+  let pendingRemoteConflict = null;
+  let localDirty = false;
+  let lastSyncedRemoteStamp = 0;
+  let lastSyncedAtMs = 0;
+  try {
+    localDirty = !isLocalOnly && localStorage.getItem(DIRTY_STORAGE_KEY) === "1";
+    lastSyncedRemoteStamp = Number(localStorage.getItem(LAST_REMOTE_STAMP_KEY) || 0) || 0;
+    lastSyncedAtMs = Number(localStorage.getItem(LAST_SYNC_AT_KEY) || 0) || 0;
+  } catch (error) { /* Ignore restricted storage errors. */ }
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -54,6 +67,8 @@ export function mountFinancasApp(cloudBridge) {
     showCardTable: false,
     purchaseAmount: "",
     purchaseInstallments: "1",
+    investmentChartMode: "institution",
+    investmentActiveSlice: "",
     mascotMessage: 0
   };
 
@@ -331,11 +346,48 @@ export function mountFinancasApp(cloudBridge) {
     return lastStorageTimestamp;
   }
 
+  function setLocalDirty(flag) {
+    localDirty = Boolean(flag);
+    if (isLocalOnly) return;
+    try {
+      if (localDirty) localStorage.setItem(DIRTY_STORAGE_KEY, "1");
+      else localStorage.removeItem(DIRTY_STORAGE_KEY);
+    } catch (error) { /* Ignore storage errors. */ }
+  }
+
+  function setLastSyncedRemoteStamp(stamp) {
+    const safe = Math.max(0, Number(stamp) || 0);
+    if (!safe) return;
+    lastSyncedRemoteStamp = safe;
+    if (isLocalOnly) return;
+    try { localStorage.setItem(LAST_REMOTE_STAMP_KEY, String(safe)); } catch (error) { /* Ignore storage errors. */ }
+  }
+
+  function setLastSyncedAt(ms) {
+    const safe = Math.max(0, Number(ms) || 0);
+    if (!safe) return;
+    lastSyncedAtMs = safe;
+    if (isLocalOnly) return;
+    try { localStorage.setItem(LAST_SYNC_AT_KEY, String(safe)); } catch (error) { /* Ignore storage errors. */ }
+  }
+
   function setSyncLabel(state, text) {
     if (disposed) return;
-    cloudBridge.onSyncState(state);
+    cloudBridge.onSyncState(state, text, lastSyncedAtMs);
     const status = $("#save-status");
     if (status) status.textContent = text;
+  }
+
+  function emitConflict(remote, remoteStamp, remoteResetAt) {
+    const remoteData = mergeSavedData(cloudBridge.extractFinanceDataFromRemote(remote));
+    pendingRemoteConflict = { remote, remoteData, remoteStamp, remoteResetAt };
+    const info = {
+      local: cloudBridge.computeSnapshotSummary(data, lastStorageTimestamp),
+      remote: cloudBridge.computeSnapshotSummary(remoteData, remoteStamp),
+      detectedAtMs: Date.now()
+    };
+    cloudBridge.onConflictChange?.(info);
+    setSyncLabel("conflict", "Conflito detectado");
   }
 
   function persist(message = "Alterações salvas", activityEvent = null, persistOptions = {}) {
@@ -350,7 +402,9 @@ export function mountFinancasApp(cloudBridge) {
     const snapshot = { ...dataToSave, _storageUpdatedAt: stamp };
     const save = async () => {
       if (disposed) return;
-      setSyncLabel("syncing", "Salvando…");
+      if (!isLocalOnly && persistOptions.skipCloud !== true && cloudWriteGateOpen && !pendingRemoteConflict) {
+        setSyncLabel("syncing", "Sincronizando…");
+      }
       const serialized = JSON.stringify(snapshot);
       let localOk = false;
       try {
@@ -376,13 +430,28 @@ export function mountFinancasApp(cloudBridge) {
         }
         setSyncLabel("local", "Salvo neste navegador");
       } else if (persistOptions.skipCloud !== true) {
+        const allowCloudWrite = Boolean(persistOptions.forceCloud) || (cloudWriteGateOpen && !pendingRemoteConflict);
+        if (!allowCloudWrite) {
+          setLocalDirty(true);
+          if (pendingRemoteConflict) {
+            setSyncLabel("conflict", "Conflito detectado");
+          } else {
+            setSyncLabel("offline", localOk ? "Offline / Pendente" : "Falha ao salvar");
+          }
+          if (message && !disposed) showToast(message + " (aguardando sincronização)");
+          return;
+        }
         try {
           await cloudBridge.saveRemote(dataToSave, stamp, { isCreate: !remoteDocExists, resetAt });
           remoteDocExists = true;
-          setSyncLabel("synced", "Sincronizado na nuvem");
+          setLocalDirty(false);
+          setLastSyncedRemoteStamp(stamp);
+          setLastSyncedAt(Date.now());
+          setSyncLabel("synced", "Sincronizado");
         } catch (cloudError) {
           console.error("Cloud sync write error:", cloudError);
-          setSyncLabel(localOk ? "offline" : "error", localOk ? "Salvo local · pendente" : "Falha ao salvar");
+          setLocalDirty(true);
+          setSyncLabel(localOk ? "offline" : "error", localOk ? "Offline / Pendente" : "Falha ao salvar");
           if (!localOk) {
             showToast("Não consegui salvar. Baixe um backup para proteger suas alterações.", true);
             return;
@@ -391,7 +460,7 @@ export function mountFinancasApp(cloudBridge) {
           return;
         }
       } else if (localOk) {
-        setSyncLabel("synced", "Sincronizado na nuvem");
+        setSyncLabel("synced", "Sincronizado");
       }
       if (message && !disposed) showToast(message);
     };
@@ -453,6 +522,17 @@ export function mountFinancasApp(cloudBridge) {
     const month = String(date.getMonth() + 1).padStart(2, "0");
     const day = String(date.getDate()).padStart(2, "0");
     return `${year}-${month}-${day}`;
+  }
+
+  function localDateTimeStamp() {
+    const date = new Date();
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    const hours = String(date.getHours()).padStart(2, "0");
+    const minutes = String(date.getMinutes()).padStart(2, "0");
+    const seconds = String(date.getSeconds()).padStart(2, "0");
+    return `${year}-${month}-${day}_${hours}-${minutes}-${seconds}`;
   }
 
   function fromISO(value) {
@@ -1121,11 +1201,13 @@ export function mountFinancasApp(cloudBridge) {
         delete item.invoiceDueDate;
         delete item.invoicePaymentId;
         delete item.invoiceContribution;
-        const receivable = data.receivables.find((entry) => entry.id === item.linkedReceivableId);
-        if (receivable?.autoInvoiceDueDate) {
-          receivable.dueDate = "";
-          delete receivable.autoInvoiceDueDate;
-        }
+        transactionReceivableIds(item).forEach((recvId) => {
+          const receivable = data.receivables.find((entry) => entry.id === recvId);
+          if (receivable?.autoInvoiceDueDate) {
+            receivable.dueDate = "";
+            delete receivable.autoInvoiceDueDate;
+          }
+        });
         return;
       }
       if (previousPayment?.cardId === cardId && previousPayment.dueDate === cycle.dueDate
@@ -1135,11 +1217,13 @@ export function mountFinancasApp(cloudBridge) {
       delete item.invoicePaymentId;
       delete item.invoiceContribution;
       linkCardPurchaseToInvoice(item, card, cycle.dueDate);
-      const receivable = data.receivables.find((entry) => entry.id === item.linkedReceivableId);
-      if (receivable && (!receivable.dueDate || receivable.autoInvoiceDueDate)) {
-        receivable.dueDate = cycle.dueDate;
-        receivable.autoInvoiceDueDate = true;
-      }
+      transactionReceivableIds(item).forEach((recvId) => {
+        const receivable = data.receivables.find((entry) => entry.id === recvId);
+        if (receivable && (!receivable.dueDate || receivable.autoInvoiceDueDate)) {
+          receivable.dueDate = cycle.dueDate;
+          receivable.autoInvoiceDueDate = true;
+        }
+      });
       reconciled += 1;
       view.commitmentMonth = periodOf(cycle.dueDate);
     });
@@ -1147,9 +1231,63 @@ export function mountFinancasApp(cloudBridge) {
     return reconciled;
   }
 
+  function transactionReceivableIds(item) {
+    if (cloudBridge.linkedReceivableIdsOf) return cloudBridge.linkedReceivableIdsOf(item);
+    const ids = [];
+    const push = (value) => {
+      const clean = String(value || "").trim();
+      if (clean && !ids.includes(clean)) ids.push(clean);
+    };
+    if (Array.isArray(item?.linkedReceivableIds)) item.linkedReceivableIds.forEach(push);
+    push(item?.linkedReceivableId);
+    return ids;
+  }
+
+  function transactionSplitEntries(item) {
+    if (Array.isArray(item?.splitEntries) && item.splitEntries.length) {
+      return item.splitEntries.map((entry) => ({
+        person: String(entry?.person || "").trim(),
+        amountCents: entry?.amountCents != null ? Number(entry.amountCents) : toCents(entry?.amount || 0),
+        receivableId: String(entry?.receivableId || "").trim()
+      })).filter((entry) => entry.person || entry.amountCents > 0 || entry.receivableId);
+    }
+    if (normalizedAllocation(item) === "shared" && String(item?.person || "").trim()) {
+      const remainingCents = Math.max(0, toCents(item.amount || 0) - toCents(item.personalAmount || 0));
+      return [{
+        person: String(item.person).trim(),
+        amountCents: remainingCents,
+        receivableId: String(item.linkedReceivableId || "").trim()
+      }];
+    }
+    return [];
+  }
+
+  function transactionDebtorLabel(item) {
+    const entries = transactionSplitEntries(item);
+    if (!entries.length) return String(item?.person || "").trim();
+    if (entries.length === 1) return entries[0].person;
+    if (entries.length === 2) return `${entries[0].person}, ${entries[1].person}`;
+    return `${entries[0].person} +${entries.length - 1}`;
+  }
+
+  function formatCentsInput(cents) {
+    const safe = Number(cents || 0);
+    if (!Number.isFinite(safe) || safe <= 0) return "";
+    return fromCents(Math.round(safe)).toFixed(2).replace(".", ",");
+  }
+
+  function parseMoneyInputCents(raw, { allowEmptyZero = false } = {}) {
+    const text = String(raw ?? "").trim();
+    if (!text) return { cents: allowEmptyZero ? 0 : 0, invalid: false, empty: true };
+    const parsed = parseAmount(text);
+    if (!Number.isFinite(parsed) || parsed < 0) return { cents: 0, invalid: true, empty: false };
+    return { cents: toCents(parsed), invalid: false, empty: false };
+  }
+
   function isEstimatedShare(item) {
+    const linkedIds = transactionReceivableIds(item);
     return item.baseline && normalizedAllocation(item) === "unknown" && !(item.personalAmount > 0)
-      && !data.receivables.some(entry => entry.id === item.linkedReceivableId);
+      && !data.receivables.some((entry) => linkedIds.includes(entry.id));
   }
 
   function analyticsExpenseAmount(item) {
@@ -1159,9 +1297,12 @@ export function mountFinancasApp(cloudBridge) {
     if (allocation === "me") return Number(item.personalAmount ?? item.amount ?? 0);
     if (item.personalAmount > 0) return Number(item.personalAmount);
     if (item.baseline && item.category && item.category !== "uncategorized") {
-      if (item.linkedReceivableId) {
-        const linked = data.receivables.find(entry => entry.id === item.linkedReceivableId);
-        if (linked) return fromCents(Math.max(0, toCents(item.amount) - toCents(linked.amount)));
+      const linkedIds = transactionReceivableIds(item);
+      if (linkedIds.length) {
+        const linkedTotalCents = data.receivables
+          .filter((entry) => linkedIds.includes(entry.id))
+          .reduce((sum, entry) => sum + toCents(entry.amount || 0), 0);
+        if (linkedTotalCents > 0) return fromCents(Math.max(0, toCents(item.amount) - linkedTotalCents));
       }
       return Number(item.amount || 0);
     }
@@ -1583,7 +1724,8 @@ export function mountFinancasApp(cloudBridge) {
     const recentRows = recentItems.map((item) => {
       const isIncome = item.type === "income";
       const amount = item.amount ?? item.personalAmount;
-      const allocationNote = !isIncome && normalizedAllocation(item) === "other" ? " · de terceiros" : !isIncome && normalizedAllocation(item) === "shared" ? ` · sua parte ${money(item.personalAmount)}` : "";
+      const splitDebtor = !isIncome && normalizedAllocation(item) === "shared" ? transactionDebtorLabel(item) : "";
+      const allocationNote = !isIncome && normalizedAllocation(item) === "other" ? " · de terceiros" : !isIncome && normalizedAllocation(item) === "shared" ? ` · sua parte ${money(item.personalAmount)}${splitDebtor ? ` · ${splitDebtor}` : ""}` : "";
       return `<div class="recent-row"><span class="recent-dot ${isIncome ? "income" : ""}"></span><div class="recent-copy"><strong>${esc(item.description)}</strong><small>${esc(item.account || "Sem conta")} · ${esc(categoryLabel(item.category || "uncategorized"))}${allocationNote}</small></div><span class="recent-amount ${isIncome ? "income" : ""}">${amount == null ? "—" : (isIncome ? "+" : "−") + money(amount)}</span></div>`;
     }).join("") || `<div class="empty-inline">Ainda não há lançamentos detalhados neste mês.</div>`;
     const budgetTotal = budgetTotalFor(period);
@@ -1679,7 +1821,7 @@ export function mountFinancasApp(cloudBridge) {
         <td><strong>${esc(item.description)}</strong><span class="sub-cell">${esc(accountLabel)}${imported ? " · planilha" : " · app"}${item.invoiceDueDate ? ` · fatura vence ${esc(dateText(item.invoiceDueDate))}` : ""}</span></td>
         <td>${item.type === "income" ? '<span class="status-pill paid">Receita</span>' : `<select class="inline-select" data-transaction-category data-id="${esc(item.id)}" aria-label="Categoria de ${esc(item.description)}">${categoryOptions(item.category || "uncategorized")}</select>`}</td>
         <td><select class="inline-select" data-transaction-kind data-id="${esc(item.id)}" aria-label="Tipo de ${esc(item.description)}">${[["unknown", "Sem tipo"], ["credit", "Crédito"], ["transfer", "Transferência"], ["pix", "Pix"], ["debit", "Débito"], ["fee", "Tarifa"], ["other", "Outro"]].map(([value, label]) => `<option value="${value}" ${transactionKind(item) === value ? "selected" : ""}>${label}</option>`).join("")}</select></td>
-        <td><span class="ownership-label">${esc(ownership)}</span></td>
+        <td><span class="ownership-label">${esc(ownership)}</span>${normalizedAllocation(item) === "shared" && transactionDebtorLabel(item) ? `<span class="sub-cell" title="${esc(transactionSplitEntries(item).map((entry) => `${entry.person}: ${money(fromCents(entry.amountCents))}`).join(" · "))}">${esc(transactionDebtorLabel(item))}</span>` : ""}</td>
         <td class="amount-cell">${money(item.amount)}${item.type === "expense" && normalizedAllocation(item) === "unknown" ? '<span class="sub-cell">Parte não informada</span>' : item.type === "expense" && personal !== item.amount ? `<span class="sub-cell">Sua parte ${money(personal)}</span>` : ""}</td>
         <td>${imported ? statusPill(item.status === "forecast" ? "Previsto" : "Histórico", item.status === "forecast" ? "projected" : "neutral") : statusPill(status[0], status[1])}</td>
         <td><div class="table-actions">${imported && item.type === "expense" ? `<button class="card-link" data-action="edit-share" data-id="${esc(item.id)}">Minha parte</button>` : `<button class="small-action" data-action="edit-transaction" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.description)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-transaction" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.description)}">${icon("trash")}</button>`}</div></td>
@@ -1695,7 +1837,8 @@ export function mountFinancasApp(cloudBridge) {
     const query = view.expenseSearch.trim().toLocaleLowerCase("pt-BR");
     const bankOptions = [...new Map(data.transactions.filter((item) => item.account).map((item) => [bankKey(item.account), item.account])).values()].sort((a, b) => a.localeCompare(b, "pt-BR"));
     const filtered = all.filter((item) => {
-      const matchesQuery = !query || `${item.description} ${item.account} ${item.note || ""}`.toLocaleLowerCase("pt-BR").includes(query);
+      const splitNames = transactionSplitEntries(item).map((entry) => entry.person).join(" ");
+      const matchesQuery = !query || `${item.description} ${item.account} ${item.note || ""} ${item.person || ""} ${splitNames}`.toLocaleLowerCase("pt-BR").includes(query);
       const allocation = normalizedAllocation(item);
       const matchesGroup = view.expenseGroup === "todos" || (item.type === "income" ? view.expenseGroup === "receitas" : allocation === view.expenseGroup);
       const matchesCategory = view.expenseCategory === "todas" || (item.type === "expense" && [(item.category || "uncategorized"), categoryById(item.category).parentId].includes(view.expenseCategory));
@@ -1896,6 +2039,105 @@ export function mountFinancasApp(cloudBridge) {
       <section class="card section-gap overdraft-card"><div class="card-header"><div><h3 class="card-title">Cheque especial</h3><p class="card-subtitle">${data.overdraft?.limit == null ? "Limite ainda não informado." : `${money(data.overdraft.used || 0)} utilizados de ${money(data.overdraft.limit)}.`}</p></div><button class="button button-light" data-action="edit-overdraft">${icon("edit")} Atualizar</button></div></section>`;
   }
 
+  function investmentChartMarkup(values) {
+    const mode = view.investmentChartMode === "category" ? "category" : "institution";
+    const resolveLabel = (item) => {
+      if (mode === "category") return String(item.type || "Investimento").trim() || "Investimento";
+      const bankId = item.institutionId || data.banks.find((bank) => bankKey(bank.name) === bankKey(item.institution))?.id || "";
+      return bankId ? bankName(bankId) : String(item.institution || "Sem banco vinculado").trim() || "Sem banco vinculado";
+    };
+    const distribution = cloudBridge.computeInvestmentDistribution(
+      values,
+      mode,
+      resolveLabel,
+      (item) => toCents(item.value || 0)
+    );
+    if (!distribution.slices.length || distribution.totalCents <= 0) return "";
+
+    const radius = 78;
+    const circumference = 2 * Math.PI * radius;
+    const gap = distribution.slices.length > 1 ? 3 : 0;
+    let offset = 0;
+    const activeKey = distribution.slices.some((s) => s.key === view.investmentActiveSlice)
+      ? view.investmentActiveSlice
+      : "";
+    const activeSlice = activeKey ? distribution.slices.find((s) => s.key === activeKey) : null;
+
+    const arcs = distribution.slices.map((slice) => {
+      const segmentLength = (slice.valueCents / distribution.totalCents) * circumference;
+      const visibleLength = Math.max(1.5, segmentLength - gap);
+      const dashArray = `${visibleLength.toFixed(2)} ${(circumference - visibleLength).toFixed(2)}`;
+      const dashOffset = (-offset).toFixed(2);
+      offset += segmentLength;
+      const isActive = activeKey === slice.key;
+      const isDimmed = Boolean(activeKey) && !isActive;
+      return `<circle
+        class="donut-slice ${isActive ? "is-active" : ""} ${isDimmed ? "is-dimmed" : ""}"
+        cx="110" cy="110" r="${radius}"
+        fill="none"
+        stroke="${slice.color}"
+        stroke-width="${isActive ? 31 : 25}"
+        stroke-dasharray="${dashArray}"
+        stroke-dashoffset="${dashOffset}"
+        data-donut-slice="${esc(slice.key)}"
+        data-donut-label="${esc(slice.label)}"
+        data-donut-value="${esc(money(fromCents(slice.valueCents)))}"
+        data-donut-percent="${esc(slice.percent.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 }))}%"
+        tabindex="0"
+        role="button"
+        aria-label="${esc(slice.label)}: ${esc(money(fromCents(slice.valueCents)))} (${esc(slice.percent.toLocaleString("pt-BR", { maximumFractionDigits: 1 }))}%)"
+      />`;
+    }).join("");
+
+    const legend = distribution.slices.map((slice) => {
+      const isActive = activeKey === slice.key;
+      return `<button type="button" class="donut-legend-item ${isActive ? "is-active" : ""}" data-donut-slice="${esc(slice.key)}" data-donut-label="${esc(slice.label)}" data-donut-value="${esc(money(fromCents(slice.valueCents)))}" data-donut-percent="${esc(slice.percent.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 }))}%">
+        <span class="donut-legend-swatch" style="background:${slice.color}"></span>
+        <span class="donut-legend-copy">
+          <strong>${esc(slice.label)}</strong>
+          <small>${slice.count} ${slice.count === 1 ? "ativo" : "ativos"}</small>
+        </span>
+        <span class="donut-legend-metrics">
+          <strong>${money(fromCents(slice.valueCents))}</strong>
+          <small>${slice.percent.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%</small>
+        </span>
+      </button>`;
+    }).join("");
+
+    const centerLabel = activeSlice ? activeSlice.label : "Total na carteira";
+    const centerValue = activeSlice ? money(fromCents(activeSlice.valueCents)) : money(fromCents(distribution.totalCents));
+    const centerSub = activeSlice
+      ? `${activeSlice.percent.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}% do total`
+      : `${distribution.slices.length} ${distribution.slices.length === 1 ? "fatia" : "fatias"}`;
+
+    return `<section class="card investment-chart-card section-gap" data-investment-chart>
+      <div class="card-header investment-chart-head">
+        <div>
+          <h3 class="card-title">Distribuição da carteira</h3>
+          <p class="card-subtitle">${mode === "institution" ? "Participação de cada instituição financeira no total acompanhado." : "Participação de cada categoria / tipo de ativo no total acompanhado."}</p>
+        </div>
+        <div class="investment-chart-toggle" role="tablist" aria-label="Agrupar distribuição por">
+          <button type="button" role="tab" aria-selected="${mode === "institution"}" class="tab-button ${mode === "institution" ? "active" : ""}" data-investment-chart-mode="institution">Por instituição</button>
+          <button type="button" role="tab" aria-selected="${mode === "category"}" class="tab-button ${mode === "category" ? "active" : ""}" data-investment-chart-mode="category">Por categoria</button>
+        </div>
+      </div>
+      <div class="investment-donut-layout">
+        <div class="investment-donut-stage">
+          <svg class="investment-donut-svg" viewBox="0 0 220 220" role="img" aria-label="Gráfico de distribuição de investimentos">
+            <circle class="donut-track" cx="110" cy="110" r="${radius}" fill="none" stroke-width="25" />
+            <g transform="rotate(-90 110 110)">${arcs}</g>
+          </svg>
+          <div class="investment-donut-center" data-donut-center aria-live="polite">
+            <span data-donut-center-label>${esc(centerLabel)}</span>
+            <strong data-donut-center-value>${esc(centerValue)}</strong>
+            <small data-donut-center-sub>${esc(centerSub)}</small>
+          </div>
+        </div>
+        <div class="investment-donut-legend">${legend}</div>
+      </div>
+    </section>`;
+  }
+
   function renderInvestments() {
     const assets = data.investmentAccounts;
     const movements = [...(data.investmentHistory || [])].reverse().sort((a, b) => b.date.localeCompare(a.date));
@@ -1912,7 +2154,8 @@ export function mountFinancasApp(cloudBridge) {
     const nonCash = sumMoney(assets.filter((item) => !item.linkedBalanceId), investmentValue);
     return `<section class="page-intro"><div><h2>Investimentos e reservas</h2><p>Acompanhe o valor que você informar, sem presumir rendimentos ou taxas.</p></div><div class="page-intro-actions"><button class="button button-primary" data-action="add-investment">${icon("plus")} Adicionar ativo</button></div></section>
       <div class="grid metric-grid"><article class="metric-card"><div class="metric-top"><span class="metric-label">Total acompanhado</span><span class="metric-icon">${icon("trend")}</span></div><div class="metric-value">${money(investmentTotal())}</div><div class="metric-foot"><span>${assets.length} ativo(s) ou reserva(s)</span></div></article><article class="metric-card"><div class="metric-top"><span class="metric-label">Dinheiro em contas e carteira</span><span class="metric-icon blue">${icon("wallet")}</span></div><div class="metric-value">${money(liquid)}</div><div class="metric-foot"><span>Conforme os saldos registrados</span></div></article><article class="metric-card"><div class="metric-top"><span class="metric-label">Ativos fora dos saldos</span><span class="metric-icon warm">${icon("coins")}</span></div><div class="metric-value">${money(nonCash)}</div><div class="metric-foot"><span>Não inclui a reserva já vinculada</span></div></article><article class="metric-card"><div class="metric-top"><span class="metric-label">Reserva de emergência</span><span class="metric-icon pink">${icon("spark")}</span></div><div class="metric-value">${money(data.balances.find((item) => item.id === "cofrinho")?.amount || 0)}</div><div class="metric-foot"><span>Valor atual do cofrinho</span></div></article></div>
-      <section class="card"><div class="card-header"><div><h3 class="card-title">Carteira por instituição</h3><p class="card-subtitle">Selecione um banco cadastrado em cada ativo. O mesmo banco pode concentrar vários investimentos.</p></div></div>${values.length ? `<div class="investment-bank-list">${groups}</div>` : `<div class="empty-state"><span class="empty-art">${icon("trend")}</span><h3>Nenhum ativo cadastrado</h3><p>Adicione o ativo e escolha a instituição que já cadastrou. O valor é sempre informado por você.</p><button class="button button-primary" data-action="add-investment">${icon("plus")} Adicionar ativo</button></div>`}</section>
+      ${investmentChartMarkup(values)}
+      <section class="card section-gap"><div class="card-header"><div><h3 class="card-title">Carteira por instituição</h3><p class="card-subtitle">Selecione um banco cadastrado em cada ativo. O mesmo banco pode concentrar vários investimentos.</p></div></div>${values.length ? `<div class="investment-bank-list">${groups}</div>` : `<div class="empty-state"><span class="empty-art">${icon("trend")}</span><h3>Nenhum ativo cadastrado</h3><p>Adicione o ativo e escolha a instituição que já cadastrou. O valor é sempre informado por você.</p><button class="button button-primary" data-action="add-investment">${icon("plus")} Adicionar ativo</button></div>`}</section>
       <section class="card table-card section-gap"><div class="table-heading"><h3>Histórico de investimentos</h3>${assets.length ? '<button class="button button-primary" data-action="investment-movement">Registrar movimentação</button>' : ""}</div>${historyRows ? `<div class="table-wrap movement-scroll" tabindex="0" aria-label="Histórico de investimentos"><table><thead><tr><th>Data</th><th>Ativo</th><th>Tipo</th><th>Descrição</th><th>Valor</th></tr></thead><tbody>${historyRows}</tbody></table></div>` : '<div class="empty-inline">Nenhuma movimentação registrada.</div>'}</section>
       <div class="note-inline section-gap">${icon("info")}<span>Os valores dos ativos são informados por você. O app não estima rentabilidade e não soma investimentos vinculados a saldos novamente ao patrimônio.</span></div>`;
   }
@@ -1970,7 +2213,7 @@ export function mountFinancasApp(cloudBridge) {
   function reportShare(item) {
     if (item.type !== "expense") return null;
     const amount = analyticsExpenseAmount(item);
-    return !amount && normalizedAllocation(item) === "unknown" && !item.linkedReceivableId ? null : reportMoney(amount);
+    return !amount && normalizedAllocation(item) === "unknown" && !transactionReceivableIds(item).length ? null : reportMoney(amount);
   }
 
   function reportNature(item) {
@@ -2310,40 +2553,135 @@ export function mountFinancasApp(cloudBridge) {
     }
   }
 
-  async function applyRemoteSnapshot(remote, showToastOnUpdate = false) {
-    if (disposed || !remote) return;
-    remoteDocExists = true;
-    const remoteStamp = cloudBridge.extractRemoteTimestampMs(remote);
-    const remoteResetAt = Number(remote.resetAt || 0);
-    const resolution = cloudBridge.resolveSyncConflict({
-      localExists: true,
+  async function reconcileWithRemote(remote, { fromManualSync = false, showToastOnUpdate = false } = {}) {
+    if (disposed) return "noop";
+    remoteDocExists = Boolean(remote);
+    const remoteStamp = remote ? cloudBridge.extractRemoteTimestampMs(remote) : 0;
+    const remoteResetAt = Number(remote?.resetAt || 0);
+    const decision = cloudBridge.detectSyncConflict({
+      localExists: lastStorageTimestamp > 0 || hasFinancialData(data),
       localHasData: hasFinancialData(data),
+      localDirty,
       localUpdatedAt: lastStorageTimestamp,
-      remoteExists: true,
-      remoteHasData: cloudBridge.hasFinancialDataContent(remote),
-      remoteClientUpdatedAt: remoteStamp,
+      lastSyncedRemoteStamp,
+      remoteExists: Boolean(remote),
+      remoteHasData: remote ? cloudBridge.hasFinancialDataContent(remote) : false,
+      remoteStamp,
       remoteResetAt
     });
-    if (resolution.action !== "apply-remote") return;
-    const remoteData = cloudBridge.extractFinanceDataFromRemote(remote);
-    const restored = mergeSavedData(remoteData);
+
+    if (decision.action === "conflict" && remote) {
+      cloudWriteGateOpen = false;
+      emitConflict(remote, remoteStamp, remoteResetAt);
+      if (fromManualSync) showToast("Conflito detectado: escolha qual versão manter.", true);
+      return "conflict";
+    }
+
+    if (decision.action === "apply-remote" && remote) {
+      const remoteData = cloudBridge.extractFinanceDataFromRemote(remote);
+      data = mergeSavedData(remoteData);
+      if (remoteResetAt > localResetTimestamp) localResetTimestamp = remoteResetAt;
+      lastStorageTimestamp = Math.max(lastStorageTimestamp, remoteStamp);
+      setLocalDirty(false);
+      setLastSyncedRemoteStamp(remoteStamp);
+      setLastSyncedAt(Date.now());
+      pendingRemoteConflict = null;
+      cloudBridge.onConflictChange?.(null);
+      cloudWriteGateOpen = true;
+      await writeLocalCacheOnly(data, lastStorageTimestamp);
+      if (disposed) return "apply-remote";
+      applyTheme();
+      if (!hasFinancialData(data)) {
+        render();
+        if (!$("#modal-root .onboarding-modal")) openOnboardingModal();
+        setSyncLabel("synced", "Sincronizado");
+        return "apply-remote";
+      }
+      if ($("#modal-root .onboarding-modal")) closeModal();
+      render();
+      setSyncLabel("synced", "Sincronizado");
+      if (showToastOnUpdate || fromManualSync) showToast("Dados atualizados da nuvem");
+      return "apply-remote";
+    }
+
+    if (decision.action === "push-local") {
+      pendingRemoteConflict = null;
+      cloudBridge.onConflictChange?.(null);
+      cloudWriteGateOpen = true;
+      await persist(fromManualSync ? "Alterações enviadas para a nuvem" : "", null, {
+        resetAt: localResetTimestamp,
+        forceCloud: true
+      });
+      return "push-local";
+    }
+
+    pendingRemoteConflict = null;
+    cloudBridge.onConflictChange?.(null);
+    cloudWriteGateOpen = true;
+    if (remoteStamp) setLastSyncedRemoteStamp(remoteStamp);
+    setLastSyncedAt(Date.now());
+    setSyncLabel("synced", "Sincronizado");
+    if (fromManualSync) showToast("Tudo já está sincronizado");
+    return decision.action;
+  }
+
+  async function applyRemoteSnapshot(remote, showToastOnUpdate = false) {
+    if (disposed || !remote) return;
+    await reconcileWithRemote(remote, { showToastOnUpdate });
+  }
+
+  async function runManualSync() {
+    if (isLocalOnly || disposed) return;
+    setSyncLabel("syncing", "Sincronizando…");
+    try {
+      const remote = await cloudBridge.fetchRemote();
+      if (disposed) return;
+      await reconcileWithRemote(remote, { fromManualSync: true });
+    } catch (error) {
+      console.error("Manual sync failed:", error);
+      setSyncLabel("offline", "Offline / Pendente");
+      showToast("Sem conexão com a nuvem agora. Seus dados continuam seguros neste navegador.", true);
+    }
+  }
+
+  async function resolveConflictUseCloud() {
+    if (!pendingRemoteConflict || disposed) return;
+    const { remoteData, remoteStamp, remoteResetAt } = pendingRemoteConflict;
+    data = clone(remoteData);
     if (remoteResetAt > localResetTimestamp) localResetTimestamp = remoteResetAt;
     lastStorageTimestamp = Math.max(lastStorageTimestamp, remoteStamp);
-    data = restored;
+    setLocalDirty(false);
+    setLastSyncedRemoteStamp(remoteStamp);
+    setLastSyncedAt(Date.now());
+    pendingRemoteConflict = null;
+    cloudWriteGateOpen = true;
+    cloudBridge.onConflictChange?.(null);
     await writeLocalCacheOnly(data, lastStorageTimestamp);
     if (disposed) return;
     applyTheme();
-    if (!hasFinancialData(data)) {
-      render();
-      if (!$("#modal-root .onboarding-modal")) openOnboardingModal();
-      setSyncLabel("synced", "Sincronizado na nuvem");
-      return;
-    }
     if ($("#modal-root .onboarding-modal")) closeModal();
     render();
-    setSyncLabel("synced", "Sincronizado na nuvem");
-    if (showToastOnUpdate) showToast("Dados atualizados da nuvem");
+    setSyncLabel("synced", "Sincronizado");
+    showToast("Versão da nuvem aplicada neste dispositivo");
   }
+
+  async function resolveConflictUseLocal() {
+    if (!pendingRemoteConflict || disposed) return;
+    pendingRemoteConflict = null;
+    cloudBridge.onConflictChange?.(null);
+    cloudWriteGateOpen = true;
+    await persist("Versão deste dispositivo enviada para a nuvem", null, {
+      resetAt: localResetTimestamp,
+      forceCloud: true
+    });
+  }
+
+  cloudBridge.onRegisterSyncActions?.({
+    syncNow: runManualSync,
+    useCloudVersion: resolveConflictUseCloud,
+    useLocalVersion: resolveConflictUseLocal,
+    downloadLocalBackup: () => exportBackup()
+  });
 
   async function initializeApp() {
     setSyncLabel(isLocalOnly ? "local" : "syncing", isLocalOnly ? "Carregando dados locais…" : "Sincronizando…");
@@ -2374,7 +2712,8 @@ export function mountFinancasApp(cloudBridge) {
       return;
     }
 
-    // Render fast from local cache while checking Firestore.
+    // Show local cache immediately for fast reading, while cloud writes stay blocked.
+    cloudWriteGateOpen = false;
     if (localCache.hasLocal && hasFinancialData(data)) {
       render();
     }
@@ -2386,56 +2725,40 @@ export function mountFinancasApp(cloudBridge) {
       remoteDocExists = Boolean(remote);
     } catch (error) {
       remoteAvailable = false;
-      console.error("Initial Firestore fetch failed:", error);
+      console.error("Initial Firestore server fetch failed:", error);
     }
     if (disposed) return;
 
+    let initialAction = "offline";
     if (remoteAvailable) {
-      const remoteStamp = remote ? cloudBridge.extractRemoteTimestampMs(remote) : 0;
-      const remoteResetAt = Number(remote?.resetAt || 0);
-      const resolution = cloudBridge.resolveSyncConflict({
-        localExists: localCache.hasLocal,
-        localHasData: hasFinancialData(data),
-        localUpdatedAt: localCache.stamp || 0,
-        remoteExists: Boolean(remote),
-        remoteHasData: remote ? cloudBridge.hasFinancialDataContent(remote) : false,
-        remoteClientUpdatedAt: remoteStamp,
-        remoteResetAt
-      });
-
-      if (resolution.action === "apply-remote" && remote) {
-        const remoteData = cloudBridge.extractFinanceDataFromRemote(remote);
-        data = mergeSavedData(remoteData);
-        if (remoteResetAt > localResetTimestamp) localResetTimestamp = remoteResetAt;
-        lastStorageTimestamp = Math.max(lastStorageTimestamp, remoteStamp);
-        await writeLocalCacheOnly(data, lastStorageTimestamp);
-        setSyncLabel("synced", "Sincronizado na nuvem");
-      } else if (resolution.action === "push-local") {
-        await persist("", null, { resetAt: localResetTimestamp });
-      } else if (resolution.action === "onboarding") {
-        setSyncLabel("synced", "Conectado à nuvem");
-      } else {
-        setSyncLabel("synced", "Sincronizado na nuvem");
-      }
+      initialAction = await reconcileWithRemote(remote, { fromManualSync: false });
     } else {
-      setSyncLabel("offline", localCache.hasLocal ? "Modo offline (cache)" : "Sem conexão com nuvem");
+      setSyncLabel("offline", localCache.hasLocal ? "Offline / Pendente" : "Offline / Sem cache");
     }
 
     if (disposed) return;
 
-    // Subscribe to real-time updates across devices (mobile, home PC, work PC).
+    // Subscribe to real-time updates across devices. Only server snapshots (fromCache === false)
+    // are treated as authoritative to unlock writes or trigger conflict checks.
     unsubscribeRemote = cloudBridge.subscribeRemote(
-      (snapData, hasPendingWrites) => {
-        if (disposed || hasPendingWrites) return;
+      (snapData, hasPendingWrites, fromCache) => {
+        if (disposed || hasPendingWrites || fromCache) return;
         if (snapData) {
-          void applyRemoteSnapshot(snapData, true);
+          void applyRemoteSnapshot(snapData, cloudWriteGateOpen);
+        } else if (!cloudWriteGateOpen && !pendingRemoteConflict) {
+          void reconcileWithRemote(null, { fromManualSync: false });
         }
       },
       (error) => {
         console.error("Realtime listener error:", error);
-        setSyncLabel("offline", "Conexão instável");
+        setSyncLabel("offline", "Offline / Pendente");
       }
     );
+
+    if (initialAction === "conflict") {
+      render();
+      return;
+    }
 
     if (!hasFinancialData()) {
       render();
@@ -2691,11 +3014,15 @@ export function mountFinancasApp(cloudBridge) {
   }
 
   function knownPeopleMarkup() {
+    const transactionPeople = data.transactions.flatMap((item) => {
+      const entries = transactionSplitEntries(item);
+      return entries.length ? entries.map((entry) => entry.person) : [item.person];
+    });
     const names = [...new Set([
       "Eu",
       ...(data.people || []),
       ...data.receivables.map((item) => item.person),
-      ...data.transactions.map((item) => item.person),
+      ...transactionPeople,
       ...data.installments.map((item) => item.owner)
     ].map((name) => String(name || "").trim()).filter(Boolean))];
     return `<datalist id="known-people">${names.map((name) => `<option value="${esc(name)}"></option>`).join("")}</datalist>`;
@@ -2726,11 +3053,25 @@ export function mountFinancasApp(cloudBridge) {
     const labeledSources = source.options.map((option) => option.value.startsWith("card:")
       ? { ...option, label: `Cartão de crédito · ${option.label}` }
       : option);
+    const initialSplitEntries = transactionSplitEntries(item);
+    const seedDebtors = initialSplitEntries.length ? initialSplitEntries : [{ person: "", amountCents: 0, receivableId: "" }];
+    const renderSplitDebtorRow = (entry = { person: "", amountCents: 0, receivableId: "" }, index = 0, totalRows = 1) => `
+      <div class="split-debtor-row" data-split-row data-split-receivable-id="${esc(entry.receivableId || "")}">
+        <div class="field">
+          <label for="split-person-${index}">Devedor ${index + 1}</label>
+          <input id="split-person-${index}" type="text" data-split-person list="known-people" value="${esc(entry.person || "")}" placeholder="Selecione ou digite um nome" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="split-amount-${index}">Valor (R$)</label>
+          <input id="split-amount-${index}" type="text" data-split-amount inputmode="decimal" value="${esc(formatCentsInput(entry.amountCents))}" placeholder="0,00">
+        </div>
+        <button type="button" class="small-action danger split-remove-btn" data-split-remove aria-label="Remover devedor ${index + 1}" title="Remover devedor" ${totalRows <= 1 ? "disabled" : ""}>${icon("trash")}</button>
+      </div>`;
     const form = `${selectField("Movimentação", "type", typeOptions, item.type)}${field("Data", "date", item.date || localToday(), { type: "date", required: true })}
       ${field("Descrição", "description", item.description, { required: true, full: true, placeholder: "Ex.: mercado, salário, internet" })}
-      ${field("Valor total", "amount", item.amount === "" ? "" : Number(item.amount).toFixed(2), { required: true, placeholder: "0,00", hint: "Use vírgula ou ponto para centavos." })}
+      ${field("Valor total", "amount", item.amount === "" ? "" : Number(item.amount).toFixed(2).replace(".", ","), { required: true, placeholder: "0,00", hint: "Use vírgula ou ponto para centavos." })}
       ${selectField("Conta ou cartão", "source", labeledSources, source.selected || source.options[0]?.value)}
-      <div class="field full card-source-hint"><span class="hint">Selecione o cartão de crédito ou marque “Crédito” se houver só um cartão cadastrado nesse banco. O limite e a fatura são atualizados no mesmo registro; despesas divididas também criam o valor a receber.</span></div>
+      <div class="field full card-source-hint"><span class="hint">Selecione o cartão de crédito ou marque “Crédito” se houver só um cartão cadastrado nesse banco. O limite e a fatura são atualizados no mesmo registro; despesas divididas também criam os valores a receber.</span></div>
       <div id="card-purchase-preview" class="form-warning hidden" aria-live="polite"></div>
       <div id="legacy-card-reconcile" class="form-warning hidden"><label><input id="field-reconcileCardPurchase" name="reconcileCardPurchase" type="checkbox"> O limite utilizado atual já inclui esta compra. Vincule-a à fatura sem descontar o limite novamente.</label></div>
       ${selectField("Tipo de lançamento", "transactionKind", kindOptions, transactionKind(item))}
@@ -2739,39 +3080,151 @@ export function mountFinancasApp(cloudBridge) {
       <div class="field full allocation-field"><label for="field-allocation">Responsável pela despesa</label><select id="field-allocation" name="allocation">${allocationOptions.map((option) => `<option value="${option.value}" ${option.value === itemAllocation ? "selected" : ""}>${option.label}</option>`).join("")}</select><span class="hint">Despesas divididas entram só pela sua parte. Valores de terceiros não entram nos gastos pessoais.</span></div>
       <div class="field category-field"><label for="field-category">Categoria</label><select id="field-category" name="category">${categoryOptions(itemCategory)}</select></div>
       <div class="nature-field">${natureSelect(item.natureza)}</div>
-      <div class="field shared-field ${itemAllocation === "shared" ? "" : "hidden"}"><label for="field-personalAmount">Sua parte</label><input id="field-personalAmount" name="personalAmount" type="text" inputmode="decimal" value="${!Number(item.personalAmount) ? "" : Number(item.personalAmount).toFixed(2)}" placeholder="0,00"></div>
-      <div class="field shared-field ${itemAllocation === "shared" ? "" : "hidden"}"><label for="field-person">Quem reembolsa</label><input id="field-person" name="person" list="known-people" value="${esc(item.person || "")}" placeholder="Selecione ou digite um nome"></div>
+      <section class="split-panel shared-field ${itemAllocation === "shared" ? "" : "hidden"}" data-split-panel>
+        <div class="split-panel-head">
+          <div>
+            <strong>Divisão da despesa</strong>
+            <small>A conta só pode ser salva quando sua parte somada aos devedores bater exatamente com o valor total.</small>
+          </div>
+          <span class="split-count-badge" data-split-count>${seedDebtors.length} ${seedDebtors.length === 1 ? "devedor" : "devedores"}</span>
+        </div>
+        <div class="split-personal-row">
+          <div class="field">
+            <label for="field-personalAmount">Sua parte (R$)</label>
+            <input id="field-personalAmount" name="personalAmount" type="text" inputmode="decimal" value="${!Number(item.personalAmount) ? "" : Number(item.personalAmount).toFixed(2).replace(".", ",")}" placeholder="0,00">
+            <span class="hint">Deixe 0,00 se toda a despesa for reembolsada por terceiros.</span>
+          </div>
+        </div>
+        <div class="split-debtor-list" data-split-list>
+          ${seedDebtors.map((entry, index) => renderSplitDebtorRow(entry, index, seedDebtors.length)).join("")}
+        </div>
+        <div class="split-actions">
+          <button type="button" class="button button-light" data-split-add>${icon("plus")} <span>Adicionar devedor</span></button>
+          <button type="button" class="button button-quiet" data-split-equal title="Divide o valor total igualmente entre você e todos os devedores">${icon("payments")} <span>Dividir igualmente</span></button>
+        </div>
+        <div class="split-summary" data-split-summary aria-live="polite"></div>
+      </section>
       ${knownPeopleMarkup()}
       ${selectField("Situação", "status", statusOptions, item.status || (item.type === "income" ? "received" : "bill"))}
       <div class="field full"><label for="field-note">Observação</label><input id="field-note" name="note" value="${esc(item.note || "")}" placeholder="Opcional"></div>
       <div class="form-warning">Registros importados servem para consulta e classificação. Somente este novo registro será somado ao total-base do mês.</div>`;
     modalFrame(record ? "Editar lançamento" : "Novo lançamento", "Registre sua parte e deixe o app atualizar o resumo mensal.", form, "transaction", record?.id || "");
-    const typeSelect = $("#field-type", $("#modal-root"));
-    const allocationSelect = $("#field-allocation", $("#modal-root"));
-    const sourceSelect = $("#field-source", $("#modal-root"));
-    const statusSelect = $("#field-status", $("#modal-root"));
-    const transactionKindSelect = $("#field-transactionKind", $("#modal-root"));
+    const modalRoot = $("#modal-root");
+    const typeSelect = $("#field-type", modalRoot);
+    const allocationSelect = $("#field-allocation", modalRoot);
+    const sourceSelect = $("#field-source", modalRoot);
+    const statusSelect = $("#field-status", modalRoot);
+    const transactionKindSelect = $("#field-transactionKind", modalRoot);
+    const amountInput = $("#field-amount", modalRoot);
+    const personalInput = $("#field-personalAmount", modalRoot);
+    const splitList = $("[data-split-list]", modalRoot);
+    const splitCountBadge = $("[data-split-count]", modalRoot);
+    const splitSummary = $("[data-split-summary]", modalRoot);
+    const submitButton = $('button[type="submit"]', modalRoot);
+
+    const readSplitValidation = () => {
+      const totalParsed = parseMoneyInputCents(amountInput.value, { allowEmptyZero: false });
+      const personalParsed = parseMoneyInputCents(personalInput.value, { allowEmptyZero: true });
+      const rows = $$("[data-split-row]", splitList);
+      const debtors = rows.map((row) => {
+        const personVal = $("[data-split-person]", row)?.value || "";
+        const amountParsed = parseMoneyInputCents($("[data-split-amount]", row)?.value || "", { allowEmptyZero: true });
+        return {
+          person: personVal,
+          amountCents: amountParsed.cents,
+          invalidAmount: amountParsed.invalid
+        };
+      });
+      return cloudBridge.validateExpenseSplit({
+        totalCents: totalParsed.invalid ? 0 : totalParsed.cents,
+        personalCents: personalParsed.cents,
+        personalInvalid: personalParsed.invalid,
+        debtors
+      });
+    };
+
+    const renumberSplitRows = () => {
+      const rows = $$("[data-split-row]", splitList);
+      rows.forEach((row, index) => {
+        const personInput = $("[data-split-person]", row);
+        const amountField = $("[data-split-amount]", row);
+        const labels = $$("label", row);
+        const removeBtn = $("[data-split-remove]", row);
+        if (personInput) {
+          personInput.id = `split-person-${index}`;
+          if (labels[0]) {
+            labels[0].setAttribute("for", `split-person-${index}`);
+            labels[0].textContent = `Devedor ${index + 1}`;
+          }
+        }
+        if (amountField) {
+          amountField.id = `split-amount-${index}`;
+          if (labels[1]) labels[1].setAttribute("for", `split-amount-${index}`);
+        }
+        if (removeBtn) {
+          removeBtn.disabled = rows.length <= 1;
+          removeBtn.setAttribute("aria-label", `Remover devedor ${index + 1}`);
+        }
+      });
+      if (splitCountBadge) {
+        splitCountBadge.textContent = `${rows.length} ${rows.length === 1 ? "devedor" : "devedores"}`;
+      }
+    };
+
+    const updateSplitUI = () => {
+      const isSharedExpense = typeSelect.value === "expense" && allocationSelect.value === "shared";
+      if (!isSharedExpense) {
+        if (submitButton) {
+          submitButton.disabled = false;
+          submitButton.title = "";
+        }
+        return;
+      }
+      renumberSplitRows();
+      const validation = readSplitValidation();
+      const diffLabel = validation.diffCents === 0
+        ? "Diferença: R$ 0,00"
+        : validation.diffCents > 0
+          ? `Faltam ${money(fromCents(validation.diffCents))}`
+          : `Excedeu ${money(fromCents(Math.abs(validation.diffCents)))}`;
+      const statusIcon = validation.valid ? icon("check") : icon("info");
+      const statusText = validation.valid ? "Conta fechada! Tudo bate com o valor total." : validation.error;
+      if (splitSummary) {
+        splitSummary.className = `split-summary ${validation.valid ? "is-valid" : "is-invalid"}`;
+        splitSummary.innerHTML = `
+          <div class="split-summary-metrics">
+            <div><span>Total</span><strong>${money(fromCents(validation.totalCents))}</strong></div>
+            <div><span>Atribuído</span><strong>${money(fromCents(validation.assignedCents))}</strong></div>
+            <div><span>${validation.diffCents === 0 ? "Saldo" : validation.diffCents > 0 ? "Falta atribuir" : "Excedente"}</span><strong>${validation.diffCents === 0 ? money(0) : money(fromCents(Math.abs(validation.diffCents)))}</strong></div>
+          </div>
+          <div class="split-summary-status">${statusIcon}<span>${esc(statusText)}${validation.valid || validation.diffCents === 0 || validation.totalCents <= 0 ? "" : ` (${esc(diffLabel)})`}</span></div>`;
+      }
+      if (submitButton) {
+        submitButton.disabled = !validation.valid;
+        submitButton.title = validation.valid ? "" : validation.error;
+      }
+    };
+
     let updateCardPurchase = () => {};
     const update = () => {
       const isIncome = typeSelect.value === "income";
-      $(".allocation-field", $("#modal-root")).classList.toggle("hidden", isIncome);
-      $(".category-field", $("#modal-root")).classList.toggle("hidden", isIncome);
-      $(".nature-field", $("#modal-root")).classList.toggle("hidden", isIncome);
-      $(".card-source-hint", $("#modal-root")).classList.toggle("hidden", isIncome);
-      $(".income-kind-field", $("#modal-root")).classList.toggle("hidden", !isIncome);
-      $$(".shared-field", $("#modal-root")).forEach((element) => element.classList.toggle("hidden", isIncome || allocationSelect.value !== "shared"));
-      $("#field-personalAmount", $("#modal-root")).required = !isIncome && allocationSelect.value === "shared";
-      $("#field-person", $("#modal-root")).required = !isIncome && allocationSelect.value === "shared";
+      $(".allocation-field", modalRoot).classList.toggle("hidden", isIncome);
+      $(".category-field", modalRoot).classList.toggle("hidden", isIncome);
+      $(".nature-field", modalRoot).classList.toggle("hidden", isIncome);
+      $(".card-source-hint", modalRoot).classList.toggle("hidden", isIncome);
+      $(".income-kind-field", modalRoot).classList.toggle("hidden", !isIncome);
+      $$(".shared-field", modalRoot).forEach((element) => element.classList.toggle("hidden", isIncome || allocationSelect.value !== "shared"));
       const wanted = isIncome ? [ { value: "received", label: "Recebido" }, { value: "due", label: "A receber" } ] : [ { value: "bill", label: "Na fatura" }, { value: "due", label: "A pagar" }, { value: "paid", label: "Pago" } ];
       const current = statusSelect.value;
       statusSelect.innerHTML = wanted.map((option) => `<option value="${option.value}" ${option.value === current ? "selected" : ""}>${option.label}</option>`).join("");
       if (!wanted.some((option) => option.value === current)) statusSelect.value = wanted[0].value;
       updateCardPurchase();
+      updateSplitUI();
     };
     updateCardPurchase = () => {
-      const preview = $("#card-purchase-preview", $("#modal-root"));
-      const reconcileBox = $("#legacy-card-reconcile", $("#modal-root"));
-      const reconcileInput = $("#field-reconcileCardPurchase", $("#modal-root"));
+      const preview = $("#card-purchase-preview", modalRoot);
+      const reconcileBox = $("#legacy-card-reconcile", modalRoot);
+      const reconcileInput = $("#field-reconcileCardPurchase", modalRoot);
       const isExplicitCard = sourceSelect.value.startsWith("card:");
       const cardSelection = transactionCardForSource(sourceSelect.value, transactionKindSelect.value);
       const isCardExpense = typeSelect.value === "expense" && Boolean(cardSelection.card);
@@ -2796,8 +3249,8 @@ export function mountFinancasApp(cloudBridge) {
       if (!card) { preview.classList.add("hidden"); reconcileBox.classList.add("hidden"); reconcileInput.checked = false; return; }
       statusSelect.value = "bill";
       transactionKindSelect.value = "credit";
-      const date = $("#field-date", $("#modal-root")).value;
-      const amountText = $("#field-amount", $("#modal-root")).value;
+      const date = $("#field-date", modalRoot).value;
+      const amountText = amountInput.value;
       const amount = amountText ? parseAmount(amountText) : 0;
       const isLegacyCardPurchase = Boolean(record && record.type === "expense" && record.cardUsageAppliedAmount == null && !record.baseline);
       const canReconcileLegacy = Boolean(isLegacyCardPurchase
@@ -2828,9 +3281,49 @@ export function mountFinancasApp(cloudBridge) {
     allocationSelect.addEventListener("change", update);
     sourceSelect.addEventListener("change", updateCardPurchase);
     transactionKindSelect.addEventListener("change", updateCardPurchase);
-    $("#field-reconcileCardPurchase", $("#modal-root")).addEventListener("change", updateCardPurchase);
-    $("#field-date", $("#modal-root")).addEventListener("input", updateCardPurchase);
-    $("#field-amount", $("#modal-root")).addEventListener("input", updateCardPurchase);
+    $("#field-reconcileCardPurchase", modalRoot).addEventListener("change", updateCardPurchase);
+    $("#field-date", modalRoot).addEventListener("input", updateCardPurchase);
+    amountInput.addEventListener("input", () => {
+      updateCardPurchase();
+      updateSplitUI();
+    });
+    personalInput.addEventListener("input", updateSplitUI);
+    splitList.addEventListener("input", updateSplitUI);
+    splitList.addEventListener("click", (event) => {
+      const removeBtn = event.target.closest("[data-split-remove]");
+      if (!removeBtn) return;
+      const rows = $$("[data-split-row]", splitList);
+      if (rows.length <= 1) return;
+      removeBtn.closest("[data-split-row]")?.remove();
+      updateSplitUI();
+    });
+    $("[data-split-add]", modalRoot)?.addEventListener("click", () => {
+      const index = $$("[data-split-row]", splitList).length;
+      const wrapper = document.createElement("div");
+      wrapper.innerHTML = renderSplitDebtorRow({ person: "", amountCents: 0, receivableId: "" }, index, index + 1);
+      const newRow = wrapper.firstElementChild;
+      if (newRow) {
+        splitList.appendChild(newRow);
+        updateSplitUI();
+        $("[data-split-person]", newRow)?.focus();
+      }
+    });
+    $("[data-split-equal]", modalRoot)?.addEventListener("click", () => {
+      const totalParsed = parseMoneyInputCents(amountInput.value, { allowEmptyZero: false });
+      if (totalParsed.invalid || totalParsed.cents <= 0) {
+        showToast("Informe um valor total maior que zero antes de dividir igualmente.", true);
+        amountInput.focus();
+        return;
+      }
+      const rows = $$("[data-split-row]", splitList);
+      const shares = cloudBridge.splitEvenlyCents(totalParsed.cents, 1 + rows.length);
+      personalInput.value = formatCentsInput(shares[0]);
+      rows.forEach((row, index) => {
+        const input = $("[data-split-amount]", row);
+        if (input) input.value = formatCentsInput(shares[index + 1]);
+      });
+      updateSplitUI();
+    });
     update();
   }
 
@@ -2988,20 +3481,50 @@ export function mountFinancasApp(cloudBridge) {
     const recordId = form.dataset.id;
     const old = recordId ? data.transactions.find((item) => item.id === recordId) : null;
     const type = getFormValue(form, "type");
-    const amount = parseAmount(getFormValue(form, "amount"));
+    const amountParsed = parseMoneyInputCents(getFormValue(form, "amount"), { allowEmptyZero: false });
+    const amount = fromCents(amountParsed.cents);
     const description = getFormValue(form, "description").trim();
-    if (!description || !Number.isFinite(amount) || amount <= 0) return showToast("Confira a descrição e informe um valor maior que zero.", true);
+    if (!description || amountParsed.invalid || amountParsed.cents <= 0) return showToast("Confira a descrição e informe um valor maior que zero.", true);
     const allocation = type === "income" ? "income" : getFormValue(form, "allocation");
-    const personalInput = parseAmount(getFormValue(form, "personalAmount"));
-    const person = getFormValue(form, "person").trim();
-    let personalAmount = type === "income" ? 0 : allocation === "other" || allocation === "unknown" ? 0 : allocation === "shared" ? personalInput : amount;
-    if (allocation === "shared" && (!Number.isFinite(personalAmount) || personalAmount < 0 || personalAmount > amount)) return showToast("Sua parte deve estar entre zero e o valor total.", true);
-    if (allocation === "shared" && !person) return showToast("Informe quem deve reembolsar a parte compartilhada.", true);
+    const isSharedExpense = type === "expense" && allocation === "shared";
+
+    let personalAmount = type === "income" ? 0 : allocation === "other" || allocation === "unknown" ? 0 : amount;
+    let splitRows = [];
+    let splitValidation = null;
+    if (isSharedExpense) {
+      const personalParsed = parseMoneyInputCents(getFormValue(form, "personalAmount"), { allowEmptyZero: true });
+      splitRows = $$("[data-split-row]", form).map((row) => {
+        const personVal = $("[data-split-person]", row)?.value || "";
+        const valueParsed = parseMoneyInputCents($("[data-split-amount]", row)?.value || "", { allowEmptyZero: true });
+        return {
+          person: personVal,
+          amountCents: valueParsed.cents,
+          invalidAmount: valueParsed.invalid,
+          receivableId: String(row.dataset.splitReceivableId || "").trim()
+        };
+      });
+      splitValidation = cloudBridge.validateExpenseSplit({
+        totalCents: amountParsed.cents,
+        personalCents: personalParsed.cents,
+        personalInvalid: personalParsed.invalid,
+        debtors: splitRows.map(({ person, amountCents, invalidAmount }) => ({ person, amountCents, invalidAmount }))
+      });
+      if (!splitValidation.valid) {
+        return showToast(splitValidation.error || "A soma das partes precisa bater exatamente com o valor total.", true);
+      }
+      personalAmount = fromCents(splitValidation.personalCents);
+    }
+
     const enteredKind = getFormValue(form, "transactionKind") || "unknown";
     const cardSelection = transactionCardForSource(getFormValue(form, "source"), enteredKind);
     if (type === "expense" && cardSelection.ambiguous) return showToast("Este banco tem mais de um cartão. Selecione o cartão específico para registrar a compra.", true);
     const source = cardSelection.source;
     const date = getFormValue(form, "date");
+    const previousReceivableIds = transactionReceivableIds(old);
+    const summaryPerson = isSharedExpense
+      ? splitValidation.normalizedDebtors.map((entry) => entry.person).join(", ")
+      : "";
+
     const item = {
       id: old?.id || id("txn"), type, date, description,
       amount, ...source, allocation,
@@ -3009,10 +3532,15 @@ export function mountFinancasApp(cloudBridge) {
       category: type === "income" ? "" : getFormValue(form, "category") || "uncategorized",
       natureza: type === "expense" && ["Essencial", "Estilo de vida"].includes(getFormValue(form, "natureza")) ? getFormValue(form, "natureza") : "",
       incomeKind: type === "income" ? (getFormValue(form, "incomeKind") || "other") : "",
-      personalAmount, status: type === "expense" && source.cardId ? "bill" : getFormValue(form, "status"), person,
-      note: getFormValue(form, "note").trim(), linkedReceivableId: old?.linkedReceivableId || ""
+      personalAmount, status: type === "expense" && source.cardId ? "bill" : getFormValue(form, "status"),
+      person: summaryPerson,
+      note: getFormValue(form, "note").trim(),
+      linkedReceivableId: old?.linkedReceivableId || "",
+      linkedReceivableIds: [...previousReceivableIds]
     };
-    if (person) data.people = [...new Set([...(data.people || []), person])];
+    if (isSharedExpense) {
+      data.people = [...new Set([...(data.people || []), ...splitValidation.normalizedDebtors.map((entry) => entry.person)])];
+    }
     if (old?.recurringId) {
       item.recurringId = old.recurringId;
       item.recurringPeriod = old.recurringPeriod;
@@ -3042,43 +3570,87 @@ export function mountFinancasApp(cloudBridge) {
     else data.transactions.push(item);
     if (oldHasCardTracking && !preserveCardBilling) syncCardUsage(old.cardUsageAppliedCardId);
 
-    if (old?.linkedReceivableId && !(item.type === "expense" && item.allocation === "shared" && item.person)) {
-      data.receivables = data.receivables.filter((receipt) => receipt.id !== old.linkedReceivableId || receipt.paid);
-      item.linkedReceivableId = "";
-    }
-
-    if (item.type === "expense" && item.allocation === "shared" && item.person) {
-      const returned = fromCents(toCents(item.amount) - toCents(item.personalAmount));
-      if (returned > 0 && reconcileLegacyCard && !item.linkedReceivableId) {
-        const linkedIds = new Set(data.transactions.filter((entry) => entry.id !== item.id).map((entry) => entry.linkedReceivableId).filter(Boolean));
-        const matchingReceivables = data.receivables.filter((entry) => !linkedIds.has(entry.id)
-          && entry.person.trim().toLocaleLowerCase("pt-BR") === item.person.toLocaleLowerCase("pt-BR")
-          && round(Number(entry.amount || 0)) === returned
-          && String(entry.description || "").trim().toLocaleLowerCase("pt-BR") === item.description.toLocaleLowerCase("pt-BR"));
-        if (matchingReceivables.length === 1) item.linkedReceivableId = matchingReceivables[0].id;
+    if (!isSharedExpense) {
+      if (previousReceivableIds.length) {
+        data.receivables = data.receivables.filter((receipt) => !previousReceivableIds.includes(receipt.id) || receipt.paid);
       }
-      const existing = data.receivables.find((receipt) => receipt.id === item.linkedReceivableId);
-      if (returned > 0) {
+      item.linkedReceivableId = "";
+      item.linkedReceivableIds = [];
+      item.splitEntries = [];
+    } else {
+      const usedReceivableIds = new Set();
+      const newLinkedIds = [];
+      const savedSplitEntries = [];
+      const otherLinkedIds = new Set(
+        data.transactions
+          .filter((entry) => entry.id !== item.id)
+          .flatMap((entry) => transactionReceivableIds(entry))
+      );
+
+      splitValidation.normalizedDebtors.forEach((debtor, index) => {
+        const requestedId = splitRows[index]?.receivableId || "";
+        const debtorAmount = fromCents(debtor.amountCents);
+        const debtorKey = debtor.person.toLocaleLowerCase("pt-BR");
+        let existing = null;
+
+        if (requestedId && previousReceivableIds.includes(requestedId) && !usedReceivableIds.has(requestedId)) {
+          existing = data.receivables.find((receipt) => receipt.id === requestedId) || null;
+        }
+        if (!existing) {
+          existing = data.receivables.find((receipt) =>
+            previousReceivableIds.includes(receipt.id)
+            && !usedReceivableIds.has(receipt.id)
+            && String(receipt.person || "").trim().toLocaleLowerCase("pt-BR") === debtorKey
+          ) || null;
+        }
+        if (!existing && reconcileLegacyCard && splitValidation.normalizedDebtors.length === 1) {
+          const matchingReceivables = data.receivables.filter((entry) =>
+            !otherLinkedIds.has(entry.id)
+            && !usedReceivableIds.has(entry.id)
+            && String(entry.person || "").trim().toLocaleLowerCase("pt-BR") === debtorKey
+            && toCents(entry.amount || 0) === debtor.amountCents
+            && String(entry.description || "").trim().toLocaleLowerCase("pt-BR") === item.description.toLocaleLowerCase("pt-BR")
+          );
+          if (matchingReceivables.length === 1) existing = matchingReceivables[0];
+        }
+
         if (existing) {
-          const changed = existing.person !== item.person || Number(existing.amount) !== returned;
-          existing.person = item.person;
+          const changed = String(existing.person || "").trim() !== debtor.person || toCents(existing.amount || 0) !== debtor.amountCents;
+          existing.person = debtor.person;
           existing.description = item.description;
-          existing.amount = returned;
+          existing.amount = debtorAmount;
           if (changed) existing.paid = false;
         } else {
-          const receipt = { id: id("recv"), person: item.person, description: item.description, amount: returned, dueDate: "", paid: false };
-          data.receivables.push(receipt);
-          item.linkedReceivableId = receipt.id;
+          existing = { id: id("recv"), person: debtor.person, description: item.description, amount: debtorAmount, dueDate: "", paid: false };
+          data.receivables.push(existing);
         }
-      } else {
-        if (existing && !existing.paid) data.receivables = data.receivables.filter((receipt) => receipt.id !== existing.id);
-        item.linkedReceivableId = "";
+
+        usedReceivableIds.add(existing.id);
+        newLinkedIds.push(existing.id);
+        savedSplitEntries.push({
+          person: debtor.person,
+          amount: debtorAmount,
+          receivableId: existing.id
+        });
+      });
+
+      const removedIds = previousReceivableIds.filter((prevId) => !usedReceivableIds.has(prevId));
+      if (removedIds.length) {
+        data.receivables = data.receivables.filter((receipt) => !removedIds.includes(receipt.id) || receipt.paid);
       }
+
+      item.splitEntries = savedSplitEntries;
+      item.linkedReceivableIds = newLinkedIds;
+      item.linkedReceivableId = newLinkedIds[0] || "";
+      item.person = savedSplitEntries.length === 1
+        ? savedSplitEntries[0].person
+        : savedSplitEntries.map((entry) => entry.person).join(", ");
     }
+
     const cardEffect = preserveCardBilling || legacyCardRecord ? null : applyCardPurchase(item);
     const cardInvoiceDueDate = cardEffect?.cycle?.dueDate || (preserveCardBilling ? old.invoiceDueDate : "");
-    if (item.linkedReceivableId) {
-      const receivable = data.receivables.find((entry) => entry.id === item.linkedReceivableId);
+    transactionReceivableIds(item).forEach((recvId) => {
+      const receivable = data.receivables.find((entry) => entry.id === recvId);
       if (receivable?.autoInvoiceDueDate && !cardInvoiceDueDate) {
         receivable.dueDate = "";
         delete receivable.autoInvoiceDueDate;
@@ -3086,16 +3658,22 @@ export function mountFinancasApp(cloudBridge) {
         receivable.dueDate = cardInvoiceDueDate;
         receivable.autoInvoiceDueDate = true;
       }
-    }
+    });
     closeModal();
     view.expenseMonth = periodOf(item.date);
     view.page = "expenses";
-    const linkedReceivable = item.linkedReceivableId ? data.receivables.find((entry) => entry.id === item.linkedReceivableId && !entry.paid) : null;
-    const receivableNote = linkedReceivable ? ` · ${money(linkedReceivable.amount)} a receber de ${linkedReceivable.person}` : "";
+    const openLinkedReceivables = transactionReceivableIds(item)
+      .map((recvId) => data.receivables.find((entry) => entry.id === recvId && !entry.paid))
+      .filter(Boolean);
+    const receivableNote = openLinkedReceivables.length === 1
+      ? ` · ${money(openLinkedReceivables[0].amount)} a receber de ${openLinkedReceivables[0].person}`
+      : openLinkedReceivables.length > 1
+        ? ` · ${money(sumMoney(openLinkedReceivables, (entry) => entry.amount))} a receber (${openLinkedReceivables.length} pessoas)`
+        : "";
     const cardDatesInvalid = Boolean(cardEffect?.card.closingDate && cardEffect?.card.dueDate && !cardInvoiceDatesValid(cardEffect.card));
     const cardNote = cardEffect?.cycle ? ` · fatura ${dateText(cardEffect.cycle.dueDate)}` : cardEffect ? cardDatesInvalid ? " · revisar datas da fatura" : " · fechamento e vencimento pendentes" : "";
     const unregisteredCard = item.type === "expense" && enteredKind === "credit" && source.bankId && !source.cardId;
-    const message = cardEffect?.cycle ? `Compra registrada · fatura vence ${dateText(cardEffect.cycle.dueDate)}${receivableNote}` : cardEffect ? cardDatesInvalid ? `Compra registrada e limite atualizado; revise as datas do cartão para definir a fatura${receivableNote}` : `Compra registrada; limite atualizado e fatura será vinculada quando as duas datas forem cadastradas${receivableNote}` : unregisteredCard ? "Compra registrada; cadastre o cartão para acompanhar limite e fatura" : old ? "Lançamento atualizado" : "Lançamento adicionado";
+    const message = cardEffect?.cycle ? `Compra registrada · fatura vence ${dateText(cardEffect.cycle.dueDate)}${receivableNote}` : cardEffect ? cardDatesInvalid ? `Compra registrada e limite atualizado; revise as datas do cartão para definir a fatura${receivableNote}` : `Compra registrada; limite atualizado e fatura será vinculada quando as duas datas forem cadastradas${receivableNote}` : unregisteredCard ? "Compra registrada; cadastre o cartão para acompanhar limite e fatura" : old ? `Lançamento atualizado${receivableNote}` : `Lançamento adicionado${receivableNote}`;
     persist(message, { action: old ? "Atualizado" : "Adicionado", entity: item.type === "income" ? "Receita" : "Lançamento", name: item.description, detail: `${money(item.amount)} · ${item.account || "Sem conta"}${item.cardId ? ` · ${data.creditLimits.find((card) => card.id === item.cardId)?.cardName || "Cartão"}${item.invoiceDueDate ? ` · fatura vence ${dateText(item.invoiceDueDate)}` : ""}` : ""}${receivableNote} · ${categoryLabel(item.category || "uncategorized")}${cardNote}` });
   }
 
@@ -3492,7 +4070,7 @@ export function mountFinancasApp(cloudBridge) {
 
   function exportBackup(source = data, prefix = "financas-backup") {
     const payload = JSON.stringify({ ...source, exportedAt: new Date().toISOString() }, null, 2);
-    downloadText(payload, `${prefix}-${localToday()}.json`, "application/json");
+    downloadText(payload, `${prefix}-${localDateTimeStamp()}.json`, "application/json");
     showToast("Backup baixado");
   }
 
@@ -3750,7 +4328,8 @@ export function mountFinancasApp(cloudBridge) {
       if (item.cardUsageAppliedAmount != null) unlinkCardPurchaseFromInvoice(item);
       data.transactions = data.transactions.filter((transaction) => transaction.id !== recordId);
       if (item.cardUsageAppliedAmount != null) syncCardUsage(item.cardUsageAppliedCardId);
-      if (item.linkedReceivableId) data.receivables = data.receivables.filter((receipt) => receipt.id !== item.linkedReceivableId || receipt.paid);
+      const linkedIds = transactionReceivableIds(item);
+      if (linkedIds.length) data.receivables = data.receivables.filter((receipt) => !linkedIds.includes(receipt.id) || receipt.paid);
       persist("Lançamento excluído", { action: "Excluído", entity: item.type === "income" ? "Receita" : "Lançamento", name: item.description, detail: `${money(item.amount)} · ${item.account || "Sem conta"}${item.invoiceDueDate ? ` · fatura ${dateText(item.invoiceDueDate)}` : ""}` }); return;
     }
     if (action === "edit-payment") {
@@ -3846,6 +4425,20 @@ export function mountFinancasApp(cloudBridge) {
       render();
       return;
     }
+    const chartModeBtn = event.target.closest("[data-investment-chart-mode]");
+    if (chartModeBtn) {
+      view.investmentChartMode = chartModeBtn.dataset.investmentChartMode === "category" ? "category" : "institution";
+      view.investmentActiveSlice = "";
+      render();
+      return;
+    }
+    const donutSliceBtn = event.target.closest("[data-donut-slice]");
+    if (donutSliceBtn) {
+      const key = donutSliceBtn.dataset.donutSlice || "";
+      view.investmentActiveSlice = view.investmentActiveSlice === key ? "" : key;
+      render();
+      return;
+    }
     const action = event.target.closest("[data-action]");
     if (action) {
       runAction(action.dataset.action, action.dataset.id || action.dataset.choiceName || action.dataset.index, action.dataset.choiceValue || action.dataset.themeChoice || action.dataset.size || "");
@@ -3854,6 +4447,52 @@ export function mountFinancasApp(cloudBridge) {
   };
 
   document.addEventListener("click", onDocClick, { signal });
+  const onDocPointerOver = (event) => {
+    const slice = event.target.closest?.("[data-donut-slice]");
+    if (!slice) return;
+    const chart = slice.closest("[data-investment-chart]");
+    if (!chart) return;
+    const key = slice.dataset.donutSlice || "";
+    const labelEl = $("[data-donut-center-label]", chart);
+    const valEl = $("[data-donut-center-value]", chart);
+    const subEl = $("[data-donut-center-sub]", chart);
+    if (labelEl) labelEl.textContent = slice.dataset.donutLabel || "";
+    if (valEl) valEl.textContent = slice.dataset.donutValue || "";
+    if (subEl) subEl.textContent = `${slice.dataset.donutPercent || ""} do total`;
+    $$("[data-donut-slice]", chart).forEach((el) => {
+      const match = el.dataset.donutSlice === key;
+      el.classList.toggle("is-hover", match);
+      el.classList.toggle("is-dimmed", !match);
+    });
+  };
+  const onDocPointerOut = (event) => {
+    const slice = event.target.closest?.("[data-donut-slice]");
+    if (!slice) return;
+    const chart = slice.closest("[data-investment-chart]");
+    if (!chart) return;
+    if (event.relatedTarget && chart.contains(event.relatedTarget) && event.relatedTarget.closest?.("[data-donut-slice]")) return;
+    const activeKey = view.investmentActiveSlice || "";
+    const activeEl = activeKey ? $(`[data-donut-slice="${CSS.escape(activeKey)}"]`, chart) : null;
+    const labelEl = $("[data-donut-center-label]", chart);
+    const valEl = $("[data-donut-center-value]", chart);
+    const subEl = $("[data-donut-center-sub]", chart);
+    if (activeEl) {
+      if (labelEl) labelEl.textContent = activeEl.dataset.donutLabel || "";
+      if (valEl) valEl.textContent = activeEl.dataset.donutValue || "";
+      if (subEl) subEl.textContent = `${activeEl.dataset.donutPercent || ""} do total`;
+    } else {
+      const count = $$(".donut-legend-item", chart).length;
+      if (labelEl) labelEl.textContent = "Total na carteira";
+      if (valEl) valEl.textContent = money(investmentTotal());
+      if (subEl) subEl.textContent = `${count} ${count === 1 ? "fatia" : "fatias"}`;
+    }
+    $$("[data-donut-slice]", chart).forEach((el) => {
+      el.classList.remove("is-hover");
+      el.classList.toggle("is-dimmed", Boolean(activeKey) && el.dataset.donutSlice !== activeKey);
+    });
+  };
+  document.addEventListener("pointerover", onDocPointerOver, { signal });
+  document.addEventListener("pointerout", onDocPointerOut, { signal });
   const onDocChange = (event) => {
     if (!appReady) return;
     if (event.target.id === "report-period") $("#report-dates").classList.toggle("hidden", event.target.value !== "custom");

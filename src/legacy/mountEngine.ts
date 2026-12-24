@@ -1,5 +1,21 @@
 import type { FinanceData } from "./data";
-import type { SyncResolution } from "../lib/syncLogic";
+import type {
+  ExpenseSplitDebtorInput,
+  ExpenseSplitValidationResult,
+  InitialSyncDecision,
+  InvestmentDistributionResult,
+  SyncConflictInfo,
+  SyncResolution,
+  SyncSnapshotSummary,
+  SyncStatusKind
+} from "../lib/syncLogic";
+
+export interface SyncActionsController {
+  syncNow: () => Promise<void>;
+  useCloudVersion: () => Promise<void>;
+  useLocalVersion: () => Promise<void>;
+  downloadLocalBackup: () => void;
+}
 
 export interface FinancasCloudBridge {
   uid: string;
@@ -15,7 +31,11 @@ export interface FinancasCloudBridge {
     options?: { isCreate?: boolean; resetAt?: number }
   ) => Promise<void>;
   subscribeRemote: (
-    onData: (remote: Record<string, unknown> | null, hasPendingWrites: boolean) => void,
+    onData: (
+      remote: Record<string, unknown> | null,
+      hasPendingWrites: boolean,
+      fromCache: boolean
+    ) => void,
     onError: (error: unknown) => void
   ) => () => void;
   extractFinanceDataFromRemote: (remote: Record<string, unknown>) => FinanceData;
@@ -30,7 +50,40 @@ export interface FinancasCloudBridge {
     remoteClientUpdatedAt: number;
     remoteResetAt?: number;
   }) => SyncResolution;
-  onSyncState: (state: "syncing" | "synced" | "offline" | "error" | "local") => void;
+  detectSyncConflict: (params: {
+    localExists: boolean;
+    localHasData: boolean;
+    localDirty: boolean;
+    localUpdatedAt: number;
+    lastSyncedRemoteStamp: number;
+    remoteExists: boolean;
+    remoteHasData: boolean;
+    remoteStamp: number;
+    remoteResetAt?: number;
+  }) => InitialSyncDecision;
+  computeSnapshotSummary: (
+    source: Partial<FinanceData> | null | undefined,
+    updatedAtMs: number
+  ) => SyncSnapshotSummary;
+  computeInvestmentDistribution: (
+    assets: any[],
+    mode: "institution" | "category",
+    resolveLabel: (asset: any) => string,
+    resolveValueCents: (asset: any) => number
+  ) => InvestmentDistributionResult;
+  splitEvenlyCents: (totalCents: number, count: number) => number[];
+  validateExpenseSplit: (params: {
+    totalCents: number;
+    personalCents: number;
+    personalInvalid?: boolean;
+    debtors: ExpenseSplitDebtorInput[];
+  }) => ExpenseSplitValidationResult;
+  linkedReceivableIdsOf: (
+    item: { linkedReceivableId?: string; linkedReceivableIds?: string[] } | null | undefined
+  ) => string[];
+  onSyncState: (state: SyncStatusKind, detail?: string, lastSyncedAtMs?: number) => void;
+  onConflictChange?: (conflict: SyncConflictInfo | null) => void;
+  onRegisterSyncActions?: (actions: SyncActionsController) => void;
 }
 
 import { mountFinancasApp as rawMountFinancasApp } from "./engine.js";
