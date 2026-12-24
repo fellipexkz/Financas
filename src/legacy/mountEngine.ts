@@ -9,6 +9,7 @@ import type {
   SyncSnapshotSummary,
   SyncStatusKind
 } from "../lib/syncLogic";
+import type { PWAInstallState } from "../lib/pwaInstall";
 
 export interface SyncActionsController {
   syncNow: () => Promise<void>;
@@ -84,6 +85,9 @@ export interface FinancasCloudBridge {
   onSyncState: (state: SyncStatusKind, detail?: string, lastSyncedAtMs?: number) => void;
   onConflictChange?: (conflict: SyncConflictInfo | null) => void;
   onRegisterSyncActions?: (actions: SyncActionsController) => void;
+  getPWAInstallState?: () => PWAInstallState;
+  subscribePWAInstall?: (listener: (state: PWAInstallState) => void) => () => void;
+  triggerPWAInstall?: () => Promise<boolean>;
 }
 
 import { mountFinancasApp as rawMountFinancasApp } from "./engine.js";

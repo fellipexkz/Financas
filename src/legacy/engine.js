@@ -2460,6 +2460,10 @@ export function mountFinancasApp(cloudBridge) {
     const localModeCard = isLocalOnly
       ? `<section class="card settings-section local-settings-card"><div class="card-header"><div><h3 class="card-title">Armazenamento local</h3><p class="card-subtitle">Modo local · Dados salvos apenas neste navegador.</p></div><button class="button button-primary" type="button" data-action="request-login">${icon("login")} Fazer login / Sincronizar na nuvem</button></div><p class="soft-note">Seus dados locais continuam intactos ao abrir a tela de login. Para manter cópias em outros dispositivos, entre com uma conta ou exporte um backup JSON.</p></section>`
       : "";
+    const pwaState = cloudBridge.getPWAInstallState?.() || { isInstallable: false, isInstalled: false, isIOS: false };
+    const pwaInstallCard = !pwaState.isInstalled && (pwaState.isInstallable || pwaState.isIOS)
+      ? `<section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Aplicativo</h3><p class="card-subtitle">Instale o Finanças no seu dispositivo para abrir em tela cheia com experiência nativa.</p></div><button class="button button-light" type="button" data-action="install-pwa">${icon("download")} Instalar aplicativo no dispositivo</button></div></section>`
+      : "";
     const dangerTitle = isLocalOnly
       ? "Apagar todos os dados salvos neste navegador"
       : "Apagar todos os dados deste app na nuvem e neste navegador";
@@ -2468,6 +2472,7 @@ export function mountFinancasApp(cloudBridge) {
       : "Contas, cartões, faturas, recorrências e lançamentos serão removidos de todos os seus dispositivos.";
     return `<section class="page-intro"><div><h2>Configurações</h2><p>Personalize a aparência e cuide dos seus dados e instituições.</p></div></section>
       ${localModeCard}
+      ${pwaInstallCard}
       <section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Aparência</h3><p class="card-subtitle">Escolha como o app será exibido neste navegador.</p></div></div>${themeSegments(data.theme, [["light","Claro"],["dark","Escuro"],["system","Sistema"]])}</section>
       <section class="card settings-section app-activity-section"><div class="card-header"><div><h3 class="card-title">Atividade no app</h3><p class="card-subtitle">A ação mais recente aparece primeiro, com os dados adicionados, alterados ou excluídos.</p></div></div>${renderActivityLog()}</section>
       <section class="card settings-section"><div class="card-header"><div><h3 class="card-title">Bancos e instituições</h3><p class="card-subtitle">Cadastre cada instituição uma vez e escolha-a em contas, cartões e investimentos.</p></div><button class="button button-primary" data-action="add-bank">${icon("plus")} Novo banco</button></div><div class="bank-directory">${banks || `<div class="empty-inline">Nenhuma instituição cadastrada.</div>`}</div></section>
@@ -4217,6 +4222,24 @@ export function mountFinancasApp(cloudBridge) {
     }
 
     if (action === "request-login") { cloudBridge.onRequestLogin?.(); return; }
+    if (action === "install-pwa") {
+      const pwaState = cloudBridge.getPWAInstallState?.();
+      if (pwaState?.isInstallable) {
+        void cloudBridge.triggerPWAInstall?.().then((accepted) => {
+          if (accepted) showToast("Aplicativo instalado com sucesso.");
+          if (view.page === "settings") render();
+        });
+        return;
+      }
+      if (pwaState?.isIOS) {
+        openModal(
+          "Instalar no iPhone / iPad",
+          `<div class="modal-note"><p>No Safari, toque no ícone <strong>Compartilhar</strong> na barra inferior e escolha <strong>Adicionar à Tela de Início</strong> para abrir o Finanças em tela cheia.</p></div><div class="modal-actions"><button type="button" class="button button-primary" data-action="close-modal">Entendi</button></div>`,
+          "Adicionar à Tela de Início"
+        );
+      }
+      return;
+    }
     if (action === "export-backup") return exportBackup();
     if (action === "import-backup") return $("#backup-file").click();
     if (action === "start-delete-confirmation") return openDeleteWordModal();
@@ -4570,6 +4593,10 @@ export function mountFinancasApp(cloudBridge) {
     if (event.key === "Escape") $("#sidebar")?.classList.remove("open");
   }, { signal });
 
+  const unsubscribePWAInstall = cloudBridge.subscribePWAInstall?.(() => {
+    if (!disposed && view.page === "settings") render();
+  });
+
   void initializeApp();
 
   return () => {
@@ -4577,6 +4604,7 @@ export function mountFinancasApp(cloudBridge) {
     clearTimeout(toastTimer);
     lifecycle.abort();
     systemThemeQuery?.removeEventListener?.("change", onSystemThemeChange);
+    if (typeof unsubscribePWAInstall === "function") unsubscribePWAInstall();
     if (typeof unsubscribeRemote === "function") {
       unsubscribeRemote();
       unsubscribeRemote = null;

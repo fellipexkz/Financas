@@ -3135,4 +3135,21 @@ td {
   }
 }
 
+/* Safe-area support for installed standalone PWAs (viewport-fit=cover) */
+@supports (padding: env(safe-area-inset-top)) {
+  .topbar {
+    padding-top: max(15px, env(safe-area-inset-top));
+    padding-left: max(clamp(22px, 4vw, 58px), env(safe-area-inset-left));
+    padding-right: max(clamp(22px, 4vw, 58px), env(safe-area-inset-right));
+  }
+  #main-content {
+    padding-bottom: max(48px, calc(28px + env(safe-area-inset-bottom)));
+  }
+  .sidebar {
+    padding-top: max(21px, env(safe-area-inset-top));
+    padding-bottom: max(17px, env(safe-area-inset-bottom));
+  }
+}
+
+
 

@@ -26,6 +26,11 @@ import {
 import { FINANCAS_SEED } from "../legacy/data";
 import { materialIconMarkup } from "../lib/icons";
 import {
+  getPWAInstallState,
+  subscribePWAInstall,
+  triggerPWAInstall
+} from "../lib/pwaInstall";
+import {
   mountFinancasApp,
   type FinancasCloudBridge,
   type SyncActionsController
@@ -222,7 +227,10 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       },
       onRegisterSyncActions: (actions) => {
         actionsRef.current = actions;
-      }
+      },
+      getPWAInstallState,
+      subscribePWAInstall,
+      triggerPWAInstall
     };
 
     const cleanup = mountFinancasApp(bridge);
