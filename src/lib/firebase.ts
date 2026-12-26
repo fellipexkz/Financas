@@ -12,6 +12,7 @@ import {
 } from "firebase/auth";
 import {
   getFirestore,
+  initializeFirestore,
   doc,
   getDoc,
   getDocFromServer,
@@ -29,7 +30,19 @@ import {
 } from "./syncLogic";
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = (() => {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+})();
 export const auth = getAuth(app);
 
 export enum OperationType {
@@ -84,22 +97,92 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+export function isFirestoreOfflineError(error: unknown): boolean {
+  const code = String((error as { code?: string })?.code || "").toLowerCase();
+  if (code === "unavailable") return true;
+  const message = (
+    error instanceof Error ? error.message : String(error || "")
+  ).toLowerCase();
+  return (
+    message.includes("the client is offline")
+    || message.includes("could not reach cloud firestore backend")
+    || message.includes("code=unavailable")
+  );
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function createOfflineError(original: unknown): Error & { code: string } {
+  const message =
+    original instanceof Error ? original.message : "Failed to get document because the client is offline.";
+  const err = new Error(message) as Error & { code: string };
+  err.code = "unavailable";
+  return err;
+}
+
 export async function testConnection(): Promise<void> {
-  try {
+  const attempt = async () => {
     await getDocFromServer(doc(db, "test", "connection"));
+  };
+  try {
+    await attempt();
   } catch (error) {
-    if (error instanceof Error && error.message.includes("the client is offline")) {
-      console.error("Verifique a configuração do Firebase — o cliente está offline.");
+    if (!isFirestoreOfflineError(error)) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    await waitMs(1500);
+    try {
+      await attempt();
+    } catch (retryError) {
+      if (isFirestoreOfflineError(retryError)) {
+        console.warn("Firestore temporariamente inacessível (modo offline até reconectar).");
+      }
     }
   }
 }
 
+export const GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
+googleProvider.addScope(GOOGLE_DRIVE_SCOPE);
+
+// Strictly in-memory OAuth access token cache (never persisted in localStorage/sessionStorage).
+let cachedDriveAccessToken: string | null = null;
+
+export function getCachedDriveAccessToken(): string | null {
+  return cachedDriveAccessToken;
+}
+
+export function clearCachedDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+}
 
 export async function signInWithGoogle(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (credential?.accessToken) {
+    cachedDriveAccessToken = credential.accessToken;
+  }
   return result.user;
+}
+
+/** Requests an in-memory Google Drive access token via popup when needed (e.g., after reload or email sign-in). */
+export async function requestGoogleDriveAccessToken(): Promise<string> {
+  const driveProvider = new GoogleAuthProvider();
+  driveProvider.addScope(GOOGLE_DRIVE_SCOPE);
+  driveProvider.setCustomParameters({
+    prompt: "consent",
+    login_hint: auth.currentUser?.email || ""
+  });
+  const result = await signInWithPopup(auth, driveProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error("Não foi possível obter autorização do Google Drive.");
+  }
+  cachedDriveAccessToken = credential.accessToken;
+  return credential.accessToken;
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
@@ -126,6 +209,7 @@ export async function sendPasswordReset(email: string): Promise<void> {
 }
 
 export async function signOutUser(): Promise<void> {
+  cachedDriveAccessToken = null;
   await signOut(auth);
 }
 
@@ -153,10 +237,29 @@ export async function fetchFinanceDocumentFromServer(
   uid: string
 ): Promise<Record<string, unknown> | null> {
   const path = financeDocPath(uid);
-  try {
+  const runGet = async () => {
     const snap = await getDocFromServer(financeDocRef(uid));
     return snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+  };
+  try {
+    return await runGet();
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      if (typeof navigator === "undefined" || navigator.onLine !== false) {
+        await waitMs(1200);
+        try {
+          return await runGet();
+        } catch (retryError) {
+          if (isFirestoreOfflineError(retryError)) {
+            console.warn("Firestore offline na inicialização; usando cache local até reconectar.");
+            throw createOfflineError(retryError);
+          }
+          handleFirestoreError(retryError, OperationType.GET, path);
+        }
+      }
+      console.warn("Dispositivo offline; usando cache local até reconectar.");
+      throw createOfflineError(error);
+    }
     handleFirestoreError(error, OperationType.GET, path);
   }
 }
@@ -231,6 +334,10 @@ export function subscribeFinanceDocument(
     },
     (error) => {
       onError(error);
+      if (isFirestoreOfflineError(error)) {
+        console.warn("Sincronização em tempo real aguardando reconexão com o Firestore.");
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.GET, path);
       } catch {

@@ -71,6 +71,15 @@ export default defineConfig(() => {
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//, /^\/__\//],
           runtimeCaching: [
+            // Google Drive REST & upload endpoints MUST bypass SW cache
+            {
+              urlPattern: /^https:\/\/www\.googleapis\.com\/drive\/v3\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^https:\/\/www\.googleapis\.com\/upload\/drive\/v3\/.*/i,
+              handler: 'NetworkOnly',
+            },
             // Firebase Auth, Firestore, and Google API traffic MUST bypass SW cache
             {
               urlPattern:
@@ -121,7 +130,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),

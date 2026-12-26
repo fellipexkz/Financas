@@ -5,6 +5,8 @@ export interface FinanceCategory {
   group: string;
   color?: string;
   parentId?: string;
+  kind?: "expense" | "income";
+  custom?: boolean;
 }
 
 export interface FinanceBank {

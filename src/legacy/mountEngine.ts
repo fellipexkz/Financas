@@ -10,6 +10,24 @@ import type {
   SyncStatusKind
 } from "../lib/syncLogic";
 import type { PWAInstallState } from "../lib/pwaInstall";
+import type { AutoBackupFrequency } from "../lib/backupMeta";
+import type { DriveBackupFile, DriveUploadResult } from "../lib/googleDrive";
+import type { NumericInputKind } from "../lib/inputValidation";
+import type {
+  BankAccountLike,
+  CardFunction,
+  CardFunctionLike,
+  PaymentMethod,
+  TransactionEntryType,
+  TransactionPaymentShape
+} from "../lib/cardMethods";
+import type {
+  CategoryKind,
+  CategoryValidationResult,
+  DefaultIncomeCategory,
+  ExpenseCategoryGroup
+} from "../lib/categories";
+import type { FinanceCategory } from "./data";
 
 export interface SyncActionsController {
   syncNow: () => Promise<void>;
@@ -88,6 +106,54 @@ export interface FinancasCloudBridge {
   getPWAInstallState?: () => PWAInstallState;
   subscribePWAInstall?: (listener: (state: PWAInstallState) => void) => () => void;
   triggerPWAInstall?: () => Promise<boolean>;
+  buildDailyDriveBackupFilename?: (now?: Date) => string;
+  formatLastBackupLabel?: (lastBackupAt: string | null | undefined, nowMs?: number) => string;
+  formatBackupDateTime?: (lastBackupAt: string | null | undefined) => string;
+  daysSinceBackup?: (lastBackupAt: string | null | undefined, nowMs?: number) => number | null;
+  isBackupOverdueAlert?: (lastBackupAt: string | null | undefined, hasData: boolean, nowMs?: number) => boolean;
+  isAutoBackupDue?: (frequency: AutoBackupFrequency, lastBackupAt: string | null | undefined, nowMs?: number) => boolean;
+  hasDriveToken?: () => boolean;
+  uploadBackupToDrive?: (fileName: string, jsonContent: string, interactive: boolean) => Promise<DriveUploadResult>;
+  listDriveBackups?: () => Promise<{ folderId: string; files: DriveBackupFile[] }>;
+  deleteDriveBackups?: (fileIds: string[]) => Promise<number>;
+  sanitizeNumericByKind?: (raw: string, kind: NumericInputKind) => string;
+  normalizeCardFunction?: (card?: CardFunctionLike | string | null) => CardFunction;
+  cardSupportsCredit?: (card?: CardFunctionLike | null) => boolean;
+  cardSupportsDebit?: (card?: CardFunctionLike | null) => boolean;
+  cardFunctionLabel?: (card?: CardFunctionLike | string | null) => string;
+  allowedPaymentMethodsForType?: (type: TransactionEntryType) => PaymentMethod[];
+  paymentMethodLabel?: (method: PaymentMethod) => string;
+  inferTransactionPaymentMethod?: (
+    item: TransactionPaymentShape | null | undefined,
+    options?: { hasCreditCards?: boolean; hasDebitCards?: boolean; hasBanks?: boolean }
+  ) => PaymentMethod;
+  formatBankChipLabel?: (bankName: string, accountName?: string, accountCountInBank?: number) => string;
+  isPixEligibleAccountType?: (type?: string | null) => boolean;
+  filterPixEligibleAccounts?: <T extends BankAccountLike>(
+    accounts: ReadonlyArray<T>,
+    includeAccountId?: string | null
+  ) => T[];
+  DEFAULT_INCOME_CATEGORIES?: ReadonlyArray<DefaultIncomeCategory>;
+  EXPENSE_GROUP_OPTIONS?: ReadonlyArray<{ value: ExpenseCategoryGroup; label: string }>;
+  CATEGORY_COLOR_OPTIONS?: ReadonlyArray<string>;
+  normalizeCategoryKind?: (category?: { kind?: string | null } | null) => CategoryKind;
+  isCustomCategory?: (category: FinanceCategory | null | undefined, defaultExpenseIds: ReadonlySet<string>) => boolean;
+  filterCategoriesByKind?: (categories: ReadonlyArray<FinanceCategory> | null | undefined, kind: CategoryKind) => FinanceCategory[];
+  categoryGroupLabel?: (group?: string | null) => string;
+  defaultCategoryColor?: (kind: CategoryKind) => string;
+  validateCustomCategoryName?: (
+    rawName: string,
+    kind: CategoryKind,
+    categories: ReadonlyArray<FinanceCategory> | null | undefined,
+    options?: { editingId?: string | null }
+  ) => CategoryValidationResult;
+  incomeCategoryOptions?: (
+    categories: ReadonlyArray<FinanceCategory> | null | undefined
+  ) => Array<{ value: string; label: string; color?: string; custom: boolean }>;
+  incomeCategoryLabel?: (
+    incomeKind: string | null | undefined,
+    categories: ReadonlyArray<FinanceCategory> | null | undefined
+  ) => string;
 }
 
 import { mountFinancasApp as rawMountFinancasApp } from "./engine.js";

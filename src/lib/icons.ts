@@ -39,7 +39,15 @@ export const MATERIAL_ICONS: Record<string, string> = {
   receipt: "receipt_long",
   settings: "settings",
   login: "login",
-  logout: "logout"
+  logout: "logout",
+  "cloud-upload": "cloud_upload",
+  "cloud-done": "cloud_done",
+  warning: "warning",
+  schedule: "schedule",
+  folder: "folder",
+  pix: "qr_code_2",
+  debit: "contactless",
+  bank: "account_balance"
 };
 
 export function materialIconName(name: string): string {

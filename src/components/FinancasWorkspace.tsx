@@ -1,12 +1,30 @@
 import { useEffect, useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import {
+  clearCachedDriveAccessToken,
   fetchFinanceDocumentFromServer,
+  getCachedDriveAccessToken,
+  requestGoogleDriveAccessToken,
   saveFinanceDocument,
   signOutUser,
   subscribeFinanceDocument,
   testConnection
 } from "../lib/firebase";
+import {
+  buildDailyDriveBackupFilename,
+  daysSinceBackup,
+  formatBackupDateTime,
+  formatLastBackupLabel,
+  isAutoBackupDue,
+  isBackupOverdueAlert
+} from "../lib/backupMeta";
+import {
+  deleteDriveBackups as deleteDriveBackupsApi,
+  DriveAuthError,
+  findOrCreateBackupFolder,
+  listDriveBackups as listDriveBackupsApi,
+  uploadBackupToDrive as uploadBackupToDriveApi
+} from "../lib/googleDrive";
 import {
   computeInvestmentDistribution,
   computeSnapshotSummary,
@@ -26,6 +44,18 @@ import {
 import { FINANCAS_SEED } from "../legacy/data";
 import { materialIconMarkup } from "../lib/icons";
 import {
+  allowedPaymentMethodsForType,
+  cardFunctionLabel,
+  cardSupportsCredit,
+  cardSupportsDebit,
+  filterPixEligibleAccounts,
+  formatBankChipLabel,
+  inferTransactionPaymentMethod,
+  isPixEligibleAccountType,
+  normalizeCardFunction,
+  paymentMethodLabel
+} from "../lib/cardMethods";
+import {
   getPWAInstallState,
   subscribePWAInstall,
   triggerPWAInstall
@@ -35,6 +65,20 @@ import {
   type FinancasCloudBridge,
   type SyncActionsController
 } from "../legacy/mountEngine";
+import { sanitizeNumericByKind } from "../lib/inputValidation";
+import {
+  CATEGORY_COLOR_OPTIONS,
+  DEFAULT_INCOME_CATEGORIES,
+  EXPENSE_GROUP_OPTIONS,
+  categoryGroupLabel,
+  defaultCategoryColor,
+  filterCategoriesByKind,
+  incomeCategoryLabel,
+  incomeCategoryOptions,
+  isCustomCategory,
+  normalizeCategoryKind,
+  validateCustomCategoryName
+} from "../lib/categories";
 
 interface Props {
   mode: "cloud" | "guest";
@@ -230,7 +274,85 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       },
       getPWAInstallState,
       subscribePWAInstall,
-      triggerPWAInstall
+      triggerPWAInstall,
+      buildDailyDriveBackupFilename,
+      formatLastBackupLabel,
+      formatBackupDateTime,
+      daysSinceBackup,
+      isBackupOverdueAlert,
+      isAutoBackupDue,
+      hasDriveToken: isGuest ? () => false : () => Boolean(getCachedDriveAccessToken()),
+      uploadBackupToDrive: isGuest
+        ? undefined
+        : async (fileName, jsonContent, interactive) => {
+            let token = getCachedDriveAccessToken();
+            if (!token) {
+              if (!interactive) {
+                throw new DriveAuthError("Autorize o Google Drive para enviar o backup automático.");
+              }
+              token = await requestGoogleDriveAccessToken();
+            }
+            try {
+              return await uploadBackupToDriveApi(token, fileName, jsonContent);
+            } catch (error) {
+              if (error instanceof DriveAuthError) {
+                clearCachedDriveAccessToken();
+                if (interactive) {
+                  const freshToken = await requestGoogleDriveAccessToken();
+                  return await uploadBackupToDriveApi(freshToken, fileName, jsonContent);
+                }
+              }
+              throw error;
+            }
+          },
+      listDriveBackups: isGuest
+        ? undefined
+        : async () => {
+            let token = getCachedDriveAccessToken();
+            if (!token) token = await requestGoogleDriveAccessToken();
+            try {
+              const folderId = await findOrCreateBackupFolder(token);
+              const files = await listDriveBackupsApi(token, folderId);
+              return { folderId, files };
+            } catch (error) {
+              if (error instanceof DriveAuthError) clearCachedDriveAccessToken();
+              throw error;
+            }
+          },
+      deleteDriveBackups: isGuest
+        ? undefined
+        : async (fileIds) => {
+            let token = getCachedDriveAccessToken();
+            if (!token) token = await requestGoogleDriveAccessToken();
+            try {
+              return await deleteDriveBackupsApi(token, fileIds);
+            } catch (error) {
+              if (error instanceof DriveAuthError) clearCachedDriveAccessToken();
+              throw error;
+            }
+          },
+      sanitizeNumericByKind,
+      normalizeCardFunction,
+      cardSupportsCredit,
+      cardSupportsDebit,
+      cardFunctionLabel,
+      allowedPaymentMethodsForType,
+      paymentMethodLabel,
+      inferTransactionPaymentMethod,
+      formatBankChipLabel,
+      isPixEligibleAccountType,
+      filterPixEligibleAccounts,
+      DEFAULT_INCOME_CATEGORIES,
+      EXPENSE_GROUP_OPTIONS,
+      CATEGORY_COLOR_OPTIONS,
+      normalizeCategoryKind,
+      isCustomCategory,
+      filterCategoriesByKind,
+      categoryGroupLabel,
+      defaultCategoryColor,
+      validateCustomCategoryName,
+      incomeCategoryOptions,
+      incomeCategoryLabel
     };
 
     const cleanup = mountFinancasApp(bridge);
@@ -455,6 +577,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
             </button>
           </div>
         </aside>
+        <div className="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
 
         <div className="workspace">
           <header className="topbar">
@@ -467,20 +590,12 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
             </div>
             <div className="topbar-actions">
               <button
-                className="button button-light quick-add-income"
-                data-action="quick-add-income"
-                aria-label="Adicionar receita"
+                className="button button-primary quick-add-transaction"
+                data-action="add-transaction"
+                aria-label="Novo lançamento"
               >
-                <span className="material-symbols-outlined app-icon" aria-hidden="true">arrow_upward</span>
-                <span>Receita</span>
-              </button>
-              <button
-                className="button button-primary quick-add-expense"
-                data-action="quick-add-expense"
-                aria-label="Adicionar despesa"
-              >
-                <span className="material-symbols-outlined app-icon" aria-hidden="true">arrow_downward</span>
-                <span>Despesa</span>
+                <span className="material-symbols-outlined app-icon" aria-hidden="true">add</span>
+                <span>Novo lançamento</span>
               </button>
             </div>
           </header>
