@@ -35,7 +35,7 @@ export const db = (() => {
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true
+        experimentalForceLongPolling: true
       },
       firebaseConfig.firestoreDatabaseId
     );
@@ -110,10 +110,6 @@ export function isFirestoreOfflineError(error: unknown): boolean {
   );
 }
 
-function waitMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function createOfflineError(original: unknown): Error & { code: string } {
   const message =
     original instanceof Error ? original.message : "Failed to get document because the client is offline.";
@@ -122,24 +118,23 @@ function createOfflineError(original: unknown): Error & { code: string } {
   return err;
 }
 
-export async function testConnection(): Promise<void> {
-  const attempt = async () => {
-    await getDocFromServer(doc(db, "test", "connection"));
-  };
-  try {
-    await attempt();
-  } catch (error) {
-    if (!isFirestoreOfflineError(error)) return;
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    await waitMs(1500);
-    try {
-      await attempt();
-    } catch (retryError) {
-      if (isFirestoreOfflineError(retryError)) {
+let connectionTestPromise: Promise<void> | null = null;
+
+export function testConnection(): Promise<void> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return Promise.resolve();
+  }
+  if (!connectionTestPromise) {
+    connectionTestPromise = (async () => {
+      try {
+        await getDocFromServer(doc(db, "test", "connection"));
+      } catch (error) {
+        if (!isFirestoreOfflineError(error)) return;
         console.warn("Firestore temporariamente inacessível (modo offline até reconectar).");
       }
-    }
+    })();
   }
+  return connectionTestPromise;
 }
 
 export const GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
@@ -237,27 +232,16 @@ export async function fetchFinanceDocumentFromServer(
   uid: string
 ): Promise<Record<string, unknown> | null> {
   const path = financeDocPath(uid);
-  const runGet = async () => {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    console.warn("Dispositivo offline; usando cache local até reconectar.");
+    throw createOfflineError(new Error("The client is offline."));
+  }
+  try {
     const snap = await getDocFromServer(financeDocRef(uid));
     return snap.exists() ? (snap.data() as Record<string, unknown>) : null;
-  };
-  try {
-    return await runGet();
   } catch (error) {
     if (isFirestoreOfflineError(error)) {
-      if (typeof navigator === "undefined" || navigator.onLine !== false) {
-        await waitMs(1200);
-        try {
-          return await runGet();
-        } catch (retryError) {
-          if (isFirestoreOfflineError(retryError)) {
-            console.warn("Firestore offline na inicialização; usando cache local até reconectar.");
-            throw createOfflineError(retryError);
-          }
-          handleFirestoreError(retryError, OperationType.GET, path);
-        }
-      }
-      console.warn("Dispositivo offline; usando cache local até reconectar.");
+      console.warn("Firestore offline na inicialização; usando cache local até reconectar.");
       throw createOfflineError(error);
     }
     handleFirestoreError(error, OperationType.GET, path);

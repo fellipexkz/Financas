@@ -57,6 +57,16 @@ import {
   normalizeCategoryKind,
   validateCustomCategoryName
 } from "./categories";
+import {
+  computeCumulativeSeries,
+  computeDailyCashflowSeries,
+  computeDonutSegments,
+  computeGoalProgressSeries,
+  computeLineChartGeometry,
+  computeSalaryForecastSeries,
+  computeShareItems,
+  niceChartMaxCents
+} from "./charts";
 
 test("integer-cent math avoids floating point drift", () => {
   assert.equal(toCents(0.1) + toCents(0.2), 30);
@@ -561,4 +571,317 @@ test("categories helpers separate expense/income, detect custom items, and valid
   assert.equal(incomeCategoryLabel("deleted-id", mixed), "Outra receita");
 });
 
+test("charts helpers compute rounded axes, shares, donut segments, cumulative series, and line geometry", () => {
+  assert.equal(niceChartMaxCents(0), 10000);
+  assert.equal(niceChartMaxCents(42000), 50000);
+  assert.equal(niceChartMaxCents(112000), 150000);
+  assert.equal(niceChartMaxCents(230000), 250000);
 
+  const shares = computeShareItems([
+    { key: "a", label: "Alfa", valueCents: 3000, color: "#111" },
+    { key: "b", label: "Beta", valueCents: 7000, color: "#222" },
+    { key: "z", label: "Zero", valueCents: 0, color: "#333" }
+  ]);
+  assert.equal(shares.totalCents, 10000);
+  assert.equal(shares.items.length, 2);
+  assert.equal(shares.items[0].key, "b");
+  assert.equal(shares.items[0].percent, 70);
+  assert.equal(shares.items[1].percent, 30);
+
+  const donut = computeDonutSegments(shares.items, 60, 2);
+  assert.equal(donut.segments.length, 2);
+  assert.ok(donut.segments[0].dashArray.includes(" "));
+  assert.equal(donut.segments[0].dashOffset, "0.00");
+
+  assert.deepEqual(computeCumulativeSeries([100, 250, -50, 200]), [100, 350, 300, 500]);
+
+  const geom = computeLineChartGeometry([0, 5000, 10000], 200, 100, 10000, 10, 10);
+  assert.equal(geom.points.length, 3);
+  assert.equal(geom.points[0].y, 90);
+  assert.equal(geom.points[1].y, 50);
+  assert.equal(geom.points[2].y, 10);
+  assert.ok(geom.linePath.startsWith("M 10 90"));
+  assert.ok(geom.areaPath.endsWith("Z"));
+});
+
+test("computeSalaryForecastSeries fills missing salary months using average of recorded salaries", () => {
+  const result = computeSalaryForecastSeries([
+    { period: "2026-10", expensesCents: 180000, salaryCents: 200000 },
+    { period: "2026-11", expensesCents: 220000, salaryCents: 220000 },
+    { period: "2026-12", expensesCents: 210000, salaryCents: null }
+  ]);
+  assert.equal(result.averageSalaryCents, 210000);
+  assert.equal(result.recordedCount, 2);
+  assert.equal(result.hasForecast, true);
+  assert.equal(result.points[0].isEstimatedSalary, false);
+  assert.equal(result.points[0].plotSalaryCents, 200000);
+  assert.equal(result.points[2].salaryCents, null);
+  assert.equal(result.points[2].isEstimatedSalary, true);
+  assert.equal(result.points[2].plotSalaryCents, 210000);
+
+  const empty = computeSalaryForecastSeries([
+    { period: "2026-12", expensesCents: 50000, salaryCents: null }
+  ]);
+  assert.equal(empty.averageSalaryCents, null);
+  assert.equal(empty.hasForecast, false);
+  assert.equal(empty.points[0].plotSalaryCents, null);
+});
+
+test("computeGoalProgressSeries deduplicates history, projects to target, and handles minimal goals", () => {
+  const series = computeGoalProgressSeries({
+    currentCents: 300000,
+    targetCents: 500000,
+    monthlyContributionCents: 100000,
+    dueDate: "2027-06-01",
+    todayIso: "2026-12-27",
+    history: [
+      { date: "2026-10-01", amountCents: 100000, type: "initial" },
+      { date: "2026-11-15", amountCents: 180000, type: "contribution" },
+      { date: "2026-11-15", amountCents: 200000, type: "contribution" },
+      { date: "2026-12-27", amountCents: 300000, type: "contribution" }
+    ]
+  });
+  assert.equal(series.actualPoints.length, 3);
+  assert.equal(series.actualPoints[1].amountCents, 200000);
+  assert.equal(series.hasHistory, true);
+  assert.equal(series.hasProjection, true);
+  assert.equal(series.projectedPoints.length, 2);
+  assert.equal(series.projectedPoints[1].amountCents, 500000);
+  assert.equal(series.reachedTargetPeriod, "2027-02");
+  assert.equal(series.duePeriod, "2027-06");
+
+  const fresh = computeGoalProgressSeries({
+    currentCents: 50000,
+    targetCents: 200000,
+    monthlyContributionCents: 0,
+    todayIso: "2026-12-27",
+    history: []
+  });
+  assert.equal(fresh.actualPoints.length, 1);
+  assert.equal(fresh.hasHistory, false);
+  assert.equal(fresh.hasProjection, false);
+  assert.equal(fresh.reachedTargetPeriod, null);
+});
+
+test("computeDailyCashflowSeries aggregates daily income/expense in cents and identifies spending peak", () => {
+  const series = computeDailyCashflowSeries({
+    period: "2026-02",
+    entries: [
+      { date: "2026-02-05", type: "income", amountCents: 450000 },
+      { date: "2026-02-12", type: "expense", amountCents: 12050 },
+      { date: "2026-02-12", type: "expense", amountCents: 38000 },
+      { date: "2026-02-20", type: "expense", amountCents: 9900 },
+      { date: "2026-03-01", type: "expense", amountCents: 999999 }, // outside period
+      { date: "bad-date", type: "expense", amountCents: 5000 }
+    ]
+  });
+  assert.equal(series.daysInMonth, 28);
+  assert.equal(series.totalIncomeCents, 450000);
+  assert.equal(series.totalExpenseCents, 59950);
+  assert.equal(series.activeDaysCount, 3);
+  assert.equal(series.peakExpenseDay?.day, 12);
+  assert.equal(series.peakExpenseDay?.expenseCents, 50050);
+  assert.equal(series.days[11].isPeakExpense, true);
+  assert.equal(series.days[4].netCents, 450000);
+
+  const empty = computeDailyCashflowSeries({ period: "2026-12", entries: [] });
+  assert.equal(empty.daysInMonth, 31);
+  assert.equal(empty.peakExpenseDay, null);
+  assert.equal(empty.activeDaysCount, 0);
+});
+
+test("computeDueAlerts separates overdue, next 7 days payments, and receivables accurately", async () => {
+  const { computeDueAlerts, diffDaysISO, formatDueRelativeLabel } = await import("./commitments");
+
+  assert.equal(diffDaysISO("2026-12-27", "2026-12-27"), 0);
+  assert.equal(diffDaysISO("2026-12-27", "2027-01-03"), 7);
+  assert.equal(diffDaysISO("2026-12-27", "2026-12-24"), -3);
+  assert.equal(diffDaysISO("invalid", "2026-12-27"), null);
+  assert.equal(formatDueRelativeLabel(-3), "Venceu há 3 dias");
+  assert.equal(formatDueRelativeLabel(-1), "Venceu ontem");
+  assert.equal(formatDueRelativeLabel(0), "Vence hoje");
+  assert.equal(formatDueRelativeLabel(1), "Vence amanhã");
+  assert.equal(formatDueRelativeLabel(5), "Vence em 5 dias");
+
+  const alerts = computeDueAlerts({
+    todayIso: "2026-12-27",
+    windowDays: 7,
+    payments: [
+      { id: "p-over", name: "Aluguel", dueDate: "2026-12-25", amount: 1500, includedAmount: 1500, paid: false },
+      { id: "p-today", name: "Internet", dueDate: "2026-12-27", amount: 119.9, includedAmount: 119.9, paid: false },
+      { id: "p-soon", name: "Fatura Itaú", dueDate: "2027-01-03", amount: 800, includedAmount: 650.1, paid: false, cardId: "c1" },
+      { id: "p-far", name: "IPVA", dueDate: "2027-01-10", amount: 900, includedAmount: 900, paid: false },
+      { id: "p-paid", name: "Energia", dueDate: "2026-12-26", amount: 220, includedAmount: 220, paid: true },
+      { id: "p-virt", name: "Parcela proj.", dueDate: "2026-12-28", amount: 100, virtual: true, paid: false }
+    ],
+    receivables: [
+      { id: "r-soon", person: "Ana", description: "Jantar", dueDate: "2026-12-29", amount: 85.5, paid: false },
+      { id: "r-far", person: "Lucas", description: "Viagem", dueDate: "2027-01-20", amount: 300, paid: false },
+      { id: "r-paid", person: "Bia", description: "Ingresso", dueDate: "2026-12-27", amount: 50, paid: true }
+    ]
+  });
+
+  assert.equal(alerts.hasAlerts, true);
+  assert.equal(alerts.overdueCount, 1);
+  assert.equal(alerts.dueSoonCount, 2);
+  assert.equal(alerts.overdueTotalCents, 150000);
+  assert.equal(alerts.dueSoonTotalCents, 77000); // 119.90 + 650.10
+  assert.equal(alerts.totalAlertCents, 227000);
+  assert.equal(alerts.receivablesDueSoonCount, 1);
+  assert.equal(alerts.receivablesDueSoonCents, 8550);
+  assert.equal(alerts.dueSoon[0].id, "p-today");
+  assert.equal(alerts.dueSoon[1].id, "p-soon");
+});
+
+test("computeMonthlyCalendar builds Sunday-first grid with payments, recurring projections, incomes, and receivables", async () => {
+  const { computeMonthlyCalendar } = await import("./commitments");
+
+  const cal = computeMonthlyCalendar({
+    period: "2026-12",
+    todayIso: "2026-12-27",
+    payments: [
+      { id: "p1", name: "Aluguel", dueDate: "2026-12-10", amount: 1500, paid: true },
+      { id: "p2", name: "Internet", dueDate: "2026-12-20", amount: 120, paid: false },
+      { id: "p3", name: "Fatura", dueDate: "2026-12-29", amount: 500, paid: false },
+      { id: "p-out", name: "Jan", dueDate: "2027-01-05", amount: 300, paid: false }
+    ],
+    recurringExpenses: [
+      { id: "rec1", name: "Streaming", amountCents: 3990, chargeDay: 31, frequency: "monthly", startDate: "2026-01-01", active: true },
+      { id: "rec2", name: "Academia", amountCents: 9900, chargeDay: 15, frequency: "monthly", startDate: "2026-01-01", active: true, lastGeneratedMonth: "2026-12" },
+      { id: "rec3", name: "Seguro anual", amountCents: 120000, chargeDay: 18, frequency: "annual", startDate: "2026-12-18", active: true },
+      { id: "rec-off", name: "Pausada", amountCents: 5000, chargeDay: 5, frequency: "monthly", startDate: "2026-01-01", active: false }
+    ],
+    incomes: [
+      { id: "i1", description: "Salário", date: "2026-12-05", amount: 4500 }
+    ],
+    receivables: [
+      { id: "r1", person: "João", description: "Almoço", dueDate: "2026-12-29", amount: 75, paid: false }
+    ]
+  });
+
+  assert.equal(cal.daysInMonth, 31);
+  assert.equal(cal.cells.length % 7, 0);
+  assert.ok(cal.weeks.length >= 4 && cal.weeks.length <= 6);
+  assert.equal(cal.totalPaymentsCents, 212000);
+  assert.equal(cal.paidPaymentsCents, 150000);
+  assert.equal(cal.openPaymentsCents, 62000);
+  assert.equal(cal.overduePaymentsCents, 12000);
+  assert.equal(cal.totalRecurringCents, 123990); // Streaming 39.90 + Seguro anual 1200.00 (Academia already generated)
+  assert.equal(cal.totalIncomeCents, 450000);
+  assert.equal(cal.totalReceivableCents, 7500);
+  assert.equal(cal.netRealCents, 238000);
+  assert.equal(cal.eventDaysCount, 6); // 5, 10, 18, 20, 29, 31
+
+  const dec27 = cal.cells.find((c) => c.inMonth && c.day === 27);
+  assert.equal(dec27?.isToday, true);
+  const dec20 = cal.cells.find((c) => c.inMonth && c.day === 20);
+  assert.equal(dec20?.hasOverdue, true);
+  const dec29 = cal.cells.find((c) => c.inMonth && c.day === 29);
+  assert.equal(dec29?.events.length, 2);
+});
+
+test("computeMonthComparison calculates integer-cent deltas and sorted category variations", async () => {
+  const { computeMonthComparison } = await import("./expenseInsights");
+
+  const cmp = computeMonthComparison(
+    {
+      period: "2026-12",
+      expensesCents: 245050,
+      incomeCents: 500000,
+      categories: [
+        { id: "food", name: "Alimentação", color: "#287b70", amountCents: 90000 },
+        { id: "home", name: "Casa", color: "#d67b35", amountCents: 100000 },
+        { id: "leisure", name: "Lazer", color: "#6e7eb8", amountCents: 55050 }
+      ]
+    },
+    {
+      period: "2026-11",
+      expensesCents: 200000,
+      incomeCents: 450000,
+      categories: [
+        { id: "food", name: "Alimentação", color: "#287b70", amountCents: 60000 },
+        { id: "home", name: "Casa", color: "#d67b35", amountCents: 120000 },
+        { id: "health", name: "Saúde", color: "#b55246", amountCents: 20000 }
+      ]
+    }
+  );
+
+  assert.equal(cmp.hasPreviousData, true);
+  assert.equal(cmp.expensesDeltaCents, 45050);
+  assert.equal(cmp.expensesDeltaPct, 22.5);
+  assert.equal(cmp.incomeDeltaCents, 50000);
+  assert.equal(cmp.incomeDeltaPct, 11.1);
+  assert.equal(cmp.netCurrentCents, 254950);
+  assert.equal(cmp.netPreviousCents, 250000);
+  assert.equal(cmp.netDeltaCents, 4950);
+  assert.equal(cmp.categoryDeltas[0].id, "leisure");
+  assert.equal(cmp.categoryDeltas[0].trend, "new");
+  assert.equal(cmp.categoryDeltas[0].deltaCents, 55050);
+  assert.equal(cmp.categoryDeltas[0].deltaPct, null);
+  assert.equal(cmp.topIncreases[0].id, "leisure");
+  assert.equal(cmp.topIncreases[1].id, "food");
+  assert.equal(cmp.topDecreases[0].id, "home");
+  assert.equal(cmp.topDecreases[0].deltaCents, -20000);
+  assert.equal(cmp.topDecreases[1].id, "health");
+
+  const noPrev = computeMonthComparison(
+    { period: "2026-12", expensesCents: 10000, incomeCents: null, categories: [] },
+    { period: "2026-11", expensesCents: 0, incomeCents: null, categories: [] }
+  );
+  assert.equal(noPrev.hasPreviousData, false);
+  assert.equal(noPrev.expensesDeltaPct, null);
+  assert.equal(noPrev.incomeDeltaCents, null);
+  assert.equal(noPrev.netCurrentCents, null);
+});
+
+test("filterTransactionsList supports cross-month global search, amount range, and invalid range guard", async () => {
+  const { filterTransactionsList } = await import("./expenseInsights");
+
+  const candidates = [
+    { id: "t1", period: "2026-12", type: "expense" as const, allocation: "me", categoryId: "food-rest", parentCategoryId: "food", bankKey: "itau", amountCents: 15000, searchText: "Jantar Restaurante Itaú" },
+    { id: "t2", period: "2026-11", type: "expense" as const, allocation: "shared", categoryId: "food", bankKey: "nubank", amountCents: 32050, searchText: "Supermercado Compra Nubank" },
+    { id: "t3", period: "2026-10", type: "income" as const, allocation: "me", categoryId: "", bankKey: "itau", amountCents: 450000, searchText: "Salário Empresa Itaú" },
+    { id: "t4", period: "2026-12", type: "expense" as const, allocation: "me", categoryId: "home", bankKey: "nubank", amountCents: 120000, searchText: "Aluguel Dezembro Nubank" }
+  ];
+
+  // Single month default
+  const decOnly = filterTransactionsList(candidates, { period: "2026-12" });
+  assert.equal(decOnly.items.length, 2);
+  assert.equal(decOnly.hasActiveFilters, false);
+  assert.equal(decOnly.isInvalidRange, false);
+
+  // Parent category match
+  const foodDec = filterTransactionsList(candidates, { period: "2026-12", category: "food" });
+  assert.deepEqual(foodDec.items.map((i) => i.id), ["t1"]);
+  assert.equal(foodDec.hasActiveFilters, true);
+
+  // Cross-month global search + min/max range
+  const globalRange = filterTransactionsList(candidates, {
+    period: "2026-12",
+    globalSearch: true,
+    minAmountCents: 10000,
+    maxAmountCents: 40000
+  });
+  assert.deepEqual(globalRange.items.map((i) => i.id), ["t1", "t2"]);
+  assert.equal(globalRange.hasActiveFilters, true);
+
+  // Global search by query + bank
+  const salaryItau = filterTransactionsList(candidates, {
+    period: "2026-12",
+    globalSearch: true,
+    query: "salário",
+    bank: "itau",
+    group: "receitas"
+  });
+  assert.deepEqual(salaryItau.items.map((i) => i.id), ["t3"]);
+
+  // Invalid range guard (min > max)
+  const invalid = filterTransactionsList(candidates, {
+    period: "2026-12",
+    minAmountCents: 50000,
+    maxAmountCents: 10000
+  });
+  assert.equal(invalid.isInvalidRange, true);
+  assert.equal(invalid.items.length, 0);
+  assert.equal(invalid.hasActiveFilters, true);
+});

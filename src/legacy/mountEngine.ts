@@ -27,6 +27,22 @@ import type {
   DefaultIncomeCategory,
   ExpenseCategoryGroup
 } from "../lib/categories";
+import type { ChartShareItem, DonutArcSegment, SparklinePoint } from "../lib/charts";
+import type {
+  DueAlertsResult,
+  IncomeCalendarInput,
+  MonthlyCalendarResult,
+  PaymentAlertInput,
+  ReceivableAlertInput,
+  RecurringCalendarInput
+} from "../lib/commitments";
+import type {
+  MonthComparisonResult,
+  MonthComparisonSnapshot,
+  TransactionFilterCandidate,
+  TransactionFilterParams,
+  TransactionFilterResult
+} from "../lib/expenseInsights";
 import type { FinanceCategory } from "./data";
 
 export interface SyncActionsController {
@@ -154,6 +170,110 @@ export interface FinancasCloudBridge {
     incomeKind: string | null | undefined,
     categories: ReadonlyArray<FinanceCategory> | null | undefined
   ) => string;
+  niceChartMaxCents?: (maxCents: number) => number;
+  computeShareItems?: (
+    items: ReadonlyArray<{ key: string; label: string; valueCents: number; color: string; count?: number }>
+  ) => { totalCents: number; items: ChartShareItem[] };
+  computeDonutSegments?: (
+    items: ReadonlyArray<{ key: string; label: string; valueCents: number; color: string; count?: number }>,
+    radius?: number,
+    gapPx?: number
+  ) => { totalCents: number; segments: DonutArcSegment[] };
+  computeCumulativeSeries?: (valuesCents: ReadonlyArray<number>) => number[];
+  computeLineChartGeometry?: (
+    valuesCents: ReadonlyArray<number>,
+    width: number,
+    height: number,
+    maxCents: number,
+    padX?: number,
+    padY?: number
+  ) => { points: SparklinePoint[]; linePath: string; areaPath: string };
+  computeSalaryForecastSeries?: (
+    items: ReadonlyArray<{ period: string; expensesCents: number; salaryCents: number | null }>
+  ) => {
+    averageSalaryCents: number | null;
+    recordedCount: number;
+    hasForecast: boolean;
+    points: Array<{
+      period: string;
+      expensesCents: number;
+      salaryCents: number | null;
+      plotSalaryCents: number | null;
+      isEstimatedSalary: boolean;
+    }>;
+  };
+  computeGoalProgressSeries?: (input: {
+    currentCents: number;
+    targetCents: number;
+    monthlyContributionCents: number;
+    dueDate?: string;
+    todayIso: string;
+    history?: ReadonlyArray<{ date: string; amountCents: number; type?: "initial" | "contribution" | "update" }>;
+    maxProjectedMonths?: number;
+  }) => {
+    points: Array<{ date: string; period: string; amountCents: number; isProjected: boolean }>;
+    actualPoints: Array<{ date: string; period: string; amountCents: number; isProjected: boolean }>;
+    projectedPoints: Array<{ date: string; period: string; amountCents: number; isProjected: boolean }>;
+    maxCents: number;
+    hasHistory: boolean;
+    hasProjection: boolean;
+    reachedTargetPeriod: string | null;
+    targetCents: number;
+    currentCents: number;
+    duePeriod: string | null;
+  };
+  computeDailyCashflowSeries?: (input: {
+    period: string;
+    entries: ReadonlyArray<{ date: string; type: "expense" | "income"; amountCents: number }>;
+  }) => {
+    period: string;
+    daysInMonth: number;
+    days: Array<{
+      day: number;
+      date: string;
+      incomeCents: number;
+      expenseCents: number;
+      netCents: number;
+      isPeakExpense: boolean;
+    }>;
+    totalIncomeCents: number;
+    totalExpenseCents: number;
+    maxExpenseCents: number;
+    maxIncomeCents: number;
+    peakExpenseDay: {
+      day: number;
+      date: string;
+      incomeCents: number;
+      expenseCents: number;
+      netCents: number;
+      isPeakExpense: boolean;
+    } | null;
+    activeDaysCount: number;
+  };
+  diffDaysISO?: (fromIso: string, toIso: string) => number | null;
+  formatDueRelativeLabel?: (daysDiff: number) => string;
+  computeDueAlerts?: (input: {
+    payments?: ReadonlyArray<PaymentAlertInput>;
+    receivables?: ReadonlyArray<ReceivableAlertInput>;
+    todayIso: string;
+    windowDays?: number;
+  }) => DueAlertsResult;
+  computeMonthlyCalendar?: (input: {
+    period: string;
+    todayIso: string;
+    payments?: ReadonlyArray<PaymentAlertInput>;
+    recurringExpenses?: ReadonlyArray<RecurringCalendarInput>;
+    incomes?: ReadonlyArray<IncomeCalendarInput>;
+    receivables?: ReadonlyArray<ReceivableAlertInput>;
+  }) => MonthlyCalendarResult;
+  computeMonthComparison?: (
+    current: MonthComparisonSnapshot,
+    previous: MonthComparisonSnapshot
+  ) => MonthComparisonResult;
+  filterTransactionsList?: <T extends TransactionFilterCandidate>(
+    candidates: ReadonlyArray<T>,
+    params: TransactionFilterParams
+  ) => TransactionFilterResult<T>;
 }
 
 import { mountFinancasApp as rawMountFinancasApp } from "./engine.js";

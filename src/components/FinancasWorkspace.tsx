@@ -61,6 +61,16 @@ import {
   triggerPWAInstall
 } from "../lib/pwaInstall";
 import {
+  computeDueAlerts,
+  computeMonthlyCalendar,
+  diffDaysISO,
+  formatDueRelativeLabel
+} from "../lib/commitments";
+import {
+  computeMonthComparison,
+  filterTransactionsList
+} from "../lib/expenseInsights";
+import {
   mountFinancasApp,
   type FinancasCloudBridge,
   type SyncActionsController
@@ -79,6 +89,16 @@ import {
   normalizeCategoryKind,
   validateCustomCategoryName
 } from "../lib/categories";
+import {
+  computeCumulativeSeries,
+  computeDailyCashflowSeries,
+  computeDonutSegments,
+  computeGoalProgressSeries,
+  computeLineChartGeometry,
+  computeSalaryForecastSeries,
+  computeShareItems,
+  niceChartMaxCents
+} from "../lib/charts";
 
 interface Props {
   mode: "cloud" | "guest";
@@ -352,7 +372,21 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       defaultCategoryColor,
       validateCustomCategoryName,
       incomeCategoryOptions,
-      incomeCategoryLabel
+      incomeCategoryLabel,
+      niceChartMaxCents,
+      computeShareItems,
+      computeDonutSegments,
+      computeCumulativeSeries,
+      computeLineChartGeometry,
+      computeSalaryForecastSeries,
+      computeGoalProgressSeries,
+      computeDailyCashflowSeries,
+      diffDaysISO,
+      formatDueRelativeLabel,
+      computeDueAlerts,
+      computeMonthlyCalendar,
+      computeMonthComparison,
+      filterTransactionsList
     };
 
     const cleanup = mountFinancasApp(bridge);
@@ -620,6 +654,15 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
           <main id="main-content" className="workspace-content" tabIndex={-1}>
             <div className="empty-inline">Carregando seus dados financeiros…</div>
           </main>
+
+          <button
+            type="button"
+            className="mobile-fab"
+            data-action="add-transaction"
+            aria-label="Novo lançamento"
+          >
+            <span className="material-symbols-outlined app-icon" aria-hidden="true">add</span>
+          </button>
         </div>
       </div>
 
