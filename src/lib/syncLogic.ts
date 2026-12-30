@@ -511,9 +511,11 @@ export function detectSyncConflict(params: {
   localDirty: boolean;
   localUpdatedAt: number;
   lastSyncedRemoteStamp: number;
+  lastSavedClientUpdatedAt?: number;
   remoteExists: boolean;
   remoteHasData: boolean;
   remoteStamp: number;
+  remoteClientUpdatedAt?: number;
   remoteResetAt?: number;
 }): InitialSyncDecision {
   const {
@@ -522,9 +524,11 @@ export function detectSyncConflict(params: {
     localDirty,
     localUpdatedAt,
     lastSyncedRemoteStamp,
+    lastSavedClientUpdatedAt = 0,
     remoteExists,
     remoteHasData,
     remoteStamp,
+    remoteClientUpdatedAt = 0,
     remoteResetAt = 0
   } = params;
 
@@ -535,16 +539,34 @@ export function detectSyncConflict(params: {
     return { action: "onboarding", reason: "first-login-empty-cloud" };
   }
 
-  // Case 1: No unsynced local edits -> server wins automatically whenever newer or local is empty.
+  // If the remote snapshot matches the exact clientUpdatedAt we just wrote, it is our own
+  // confirmed server echo (possibly with a slightly later serverTimestamp). Never conflict with ourselves.
+  const isOwnWriteEcho =
+    lastSavedClientUpdatedAt > 0 &&
+    remoteClientUpdatedAt > 0 &&
+    remoteClientUpdatedAt === lastSavedClientUpdatedAt;
+
+  if (isOwnWriteEcho && !localDirty) {
+    return { action: "noop", reason: "own-write-echo" };
+  }
+
+  // Case 1: No unsynced local edits -> server wins automatically whenever newer, changed since
+  // last sync (even if device clocks are skewed), or local cache is empty.
   if (!localDirty) {
-    if (remoteResetAt > 0 && remoteResetAt > localUpdatedAt) {
+    if (remoteResetAt > 0 && (remoteResetAt > lastSyncedRemoteStamp || remoteResetAt > localUpdatedAt)) {
       return { action: "apply-remote", reason: "remote-reset-newer", remoteStamp };
+    }
+    if (!localHasData && remoteHasData) {
+      return { action: "apply-remote", reason: "hydrate-empty-local", remoteStamp };
     }
     if (remoteStamp > localUpdatedAt) {
       return { action: "apply-remote", reason: "remote-newer-clean-local", remoteStamp };
     }
-    if (!localHasData && remoteHasData) {
-      return { action: "apply-remote", reason: "hydrate-empty-local", remoteStamp };
+    if (lastSyncedRemoteStamp > 0 && remoteStamp > 0 && remoteStamp !== lastSyncedRemoteStamp) {
+      return { action: "apply-remote", reason: "remote-changed-since-last-sync", remoteStamp };
+    }
+    if (lastSyncedRemoteStamp === 0 && remoteStamp > 0 && remoteHasData) {
+      return { action: "apply-remote", reason: "initial-cloud-hydration", remoteStamp };
     }
     if (!remoteHasData && !localHasData) {
       return { action: "onboarding", reason: "both-empty" };
@@ -553,6 +575,10 @@ export function detectSyncConflict(params: {
   }
 
   // Case 2: Local device has unsynced edits.
+  if (isOwnWriteEcho) {
+    return { action: "push-local", reason: "own-write-echo-follow-up", localStamp: localUpdatedAt };
+  }
+
   if (!remoteHasData && localHasData) {
     return { action: "push-local", reason: "local-dirty-remote-empty", localStamp: localUpdatedAt };
   }

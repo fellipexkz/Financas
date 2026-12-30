@@ -70,6 +70,35 @@ import {
   computeMonthComparison,
   filterTransactionsList
 } from "../lib/expenseInsights";
+import { downloadFinancialReportPdf } from "../lib/pdfReport";
+import { fetchBudgetRecommendations } from "../lib/budgetAdvisor";
+import {
+  addMonthlyDeposit,
+  computeMonthlySavingsHistory,
+  computeMonthlySavingsProgress,
+  computeMonthlySavingsTargetLinePct
+} from "../lib/savingsGoal";
+import {
+  evaluateBudgetAlerts,
+  formatBudgetAlertNotification
+} from "../lib/budgetAlerts";
+import {
+  applyRulesToTransactions,
+  matchCategoryRule,
+  normalizeMatchText,
+  removeCategoryRule,
+  suggestCategoryFromHistory,
+  suggestRuleKeyword,
+  upsertCategoryRule
+} from "../lib/categoryRules";
+import {
+  DEFAULT_INVESTMENT_TYPES,
+  computeInvestmentGrowthSeries,
+  computeInvestmentTypeGoalsProgress,
+  normalizeInvestmentTypeKey,
+  removeInvestmentTypeGoal,
+  upsertInvestmentTypeGoal
+} from "../lib/investmentAnalytics";
 import {
   mountFinancasApp,
   type FinancasCloudBridge,
@@ -130,13 +159,13 @@ function syncMetaFor(state: SyncStatusKind): {
       return {
         icon: "cloud_done",
         label: "Sincronizado",
-        detail: "Seus dados estão atualizados na nuvem e em cache neste navegador."
+        detail: "Sincronização em tempo real ativa entre este dispositivo, PC e celular."
       };
     case "syncing":
       return {
         icon: "sync",
         label: "Sincronizando…",
-        detail: "Verificando e enviando alterações para o servidor."
+        detail: "Verificando e enviando alterações para a nuvem."
       };
     case "conflict":
       return {
@@ -148,7 +177,7 @@ function syncMetaFor(state: SyncStatusKind): {
       return {
         icon: "cloud_off",
         label: "Offline / Pendente",
-        detail: "Alterações salvas localmente aguardando conexão com a nuvem."
+        detail: "Alterações salvas localmente. Serão enviadas assim que a conexão voltar."
       };
     case "error":
       return {
@@ -161,7 +190,7 @@ function syncMetaFor(state: SyncStatusKind): {
       return {
         icon: "hard_drive",
         label: "Modo local",
-        detail: "Dados salvos exclusivamente neste navegador."
+        detail: "Dados salvos apenas neste navegador. Entre com sua conta para sincronizar entre dispositivos."
       };
   }
 }
@@ -236,6 +265,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
   const [conflictModalOpen, setConflictModalOpen] = useState(false);
   const [resolving, setResolving] = useState<"" | "cloud" | "local">("");
   const [signingOut, setSigningOut] = useState(false);
+  const [fabOpen, setFabOpen] = useState(false);
 
   const actionsRef = useRef<SyncActionsController | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -386,7 +416,28 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       computeDueAlerts,
       computeMonthlyCalendar,
       computeMonthComparison,
-      filterTransactionsList
+      filterTransactionsList,
+      downloadFinancialReportPdf,
+      fetchBudgetRecommendations,
+      computeMonthlySavingsProgress,
+      computeMonthlySavingsHistory,
+      computeMonthlySavingsTargetLinePct,
+      addMonthlyDeposit,
+      evaluateBudgetAlerts,
+      formatBudgetAlertNotification,
+      normalizeMatchText,
+      matchCategoryRule,
+      suggestCategoryFromHistory,
+      upsertCategoryRule,
+      removeCategoryRule,
+      applyRulesToTransactions,
+      suggestRuleKeyword,
+      DEFAULT_INVESTMENT_TYPES,
+      normalizeInvestmentTypeKey,
+      upsertInvestmentTypeGoal,
+      removeInvestmentTypeGoal,
+      computeInvestmentTypeGoalsProgress,
+      computeInvestmentGrowthSeries
     };
 
     const cleanup = mountFinancasApp(bridge);
@@ -395,6 +446,15 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       cleanup();
     };
   }, [effectiveUid, effectiveEmail, isGuest, onRequestLogin]);
+
+  useEffect(() => {
+    if (!fabOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setFabOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fabOpen]);
 
   useEffect(() => {
     if (!popoverOpen) return;
@@ -492,6 +552,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
             <button className="nav-item" data-page="planning">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">analytics</span>
               <span>Planejamento</span>
+              <span className="nav-count hidden" id="nav-budget-alert-count"></span>
             </button>
             <button className="nav-item" data-page="commitments">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">calendar_month</span>
@@ -655,14 +716,81 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
             <div className="empty-inline">Carregando seus dados financeiros…</div>
           </main>
 
-          <button
-            type="button"
-            className="mobile-fab"
-            data-action="add-transaction"
-            aria-label="Novo lançamento"
-          >
-            <span className="material-symbols-outlined app-icon" aria-hidden="true">add</span>
-          </button>
+          {fabOpen && (
+            <button
+              type="button"
+              className="fab-backdrop"
+              aria-label="Fechar atalhos rápidos"
+              onClick={() => setFabOpen(false)}
+            />
+          )}
+          <div className={`fab-speed-dial${fabOpen ? " is-open" : ""}`} aria-label="Atalhos rápidos">
+            {fabOpen && (
+              <div className="fab-menu" role="menu" aria-label="Ações rápidas">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="fab-menu-item"
+                  data-page="commitments"
+                  data-tab="invoices"
+                  onClick={() => setFabOpen(false)}
+                >
+                  <span className="fab-menu-label">Conferir faturas</span>
+                  <span className="fab-menu-icon is-neutral" aria-hidden="true">
+                    <span className="material-symbols-outlined">receipt_long</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="fab-menu-item"
+                  data-action="add-transaction"
+                  onClick={() => setFabOpen(false)}
+                >
+                  <span className="fab-menu-label">Lançamento completo</span>
+                  <span className="fab-menu-icon is-neutral" aria-hidden="true">
+                    <span className="material-symbols-outlined">edit_note</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="fab-menu-item"
+                  data-action="quick-add-income"
+                  onClick={() => setFabOpen(false)}
+                >
+                  <span className="fab-menu-label">Receita rápida</span>
+                  <span className="fab-menu-icon is-income" aria-hidden="true">
+                    <span className="material-symbols-outlined">arrow_upward</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="fab-menu-item"
+                  data-action="quick-expense-simple"
+                  onClick={() => setFabOpen(false)}
+                >
+                  <span className="fab-menu-label">Gasto rápido</span>
+                  <span className="fab-menu-icon is-expense" aria-hidden="true">
+                    <span className="material-symbols-outlined">bolt</span>
+                  </span>
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              className={`mobile-fab${fabOpen ? " is-open" : ""}`}
+              aria-label={fabOpen ? "Fechar atalhos" : "Atalhos rápidos"}
+              aria-expanded={fabOpen}
+              aria-haspopup="menu"
+              onClick={() => setFabOpen((prev) => !prev)}
+            >
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">
+                {fabOpen ? "close" : "add"}
+              </span>
+            </button>
+          </div>
         </div>
       </div>
 

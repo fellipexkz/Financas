@@ -2,6 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { FINANCAS_SEED } from "../legacy/data";
 import {
+  sanitizeBudgetAdvisorRequest,
+  validateBudgetAdvisorResponse
+} from "./budgetAdvisor";
+import {
   toCents,
   fromCents,
   sumMoney,
@@ -884,4 +888,483 @@ test("filterTransactionsList supports cross-month global search, amount range, a
   assert.equal(invalid.isInvalidRange, true);
   assert.equal(invalid.items.length, 0);
   assert.equal(invalid.hasActiveFilters, true);
+});
+
+test("filterTransactionsList supports custom cross-month ISO date range and invalid date guard", async () => {
+  const { filterTransactionsList } = await import("./expenseInsights");
+
+  const candidates = [
+    { id: "d1", period: "2026-11", date: "2026-11-20", type: "expense" as const, allocation: "me", categoryId: "food", bankKey: "itau", amountCents: 5000, searchText: "Padaria" },
+    { id: "d2", period: "2026-12", date: "2026-12-05", type: "expense" as const, allocation: "me", categoryId: "transport", bankKey: "itau", amountCents: 2500, searchText: "Passagem" },
+    { id: "d3", period: "2026-12", date: "2026-12-27", type: "expense" as const, allocation: "me", categoryId: "food", bankKey: "itau", amountCents: 1500, searchText: "Lanche" },
+    { id: "d4", period: "2026-12", date: "", type: "expense" as const, allocation: "me", categoryId: "food", bankKey: "itau", amountCents: 9900, searchText: "Sem data" }
+  ];
+
+  const range = filterTransactionsList(candidates, {
+    period: "2026-12",
+    dateFrom: "2026-11-18",
+    dateTo: "2026-12-10"
+  });
+  assert.equal(range.hasActiveFilters, true);
+  assert.equal(range.isInvalidDateRange, false);
+  assert.deepEqual(range.items.map((i) => i.id), ["d1", "d2"]);
+
+  const openStart = filterTransactionsList(candidates, {
+    period: "2026-12",
+    dateFrom: "2026-12-10"
+  });
+  assert.deepEqual(openStart.items.map((i) => i.id), ["d3"]);
+
+  const invalidDate = filterTransactionsList(candidates, {
+    period: "2026-12",
+    dateFrom: "2026-12-20",
+    dateTo: "2026-12-01"
+  });
+  assert.equal(invalidDate.isInvalidDateRange, true);
+  assert.equal(invalidDate.hasActiveFilters, true);
+  assert.equal(invalidDate.items.length, 0);
+});
+
+test("budgetAdvisor sanitizes inputs and filters AI responses to allowed categories", () => {
+  const invalid = sanitizeBudgetAdvisorRequest({ period: "invalid", categories: [] });
+  assert.equal(invalid.ok, false);
+
+  const sanitized = sanitizeBudgetAdvisorRequest({
+    period: "2027-01",
+    periodLabel: "Janeiro de 2027",
+    monthlyIncome: 3000,
+    avgIncome: -50,
+    totalSpent: 1200.456,
+    totalBudget: 800,
+    installmentsMonthly: 350,
+    emergencyCurrent: 2000,
+    monthsAnalyzed: 3,
+    categories: [
+      { id: "food", name: "Alimentação", group: "essential", currentSpent: 520.33, avgSpent: 480.1, currentLimit: 0 },
+      { id: "leisure", name: "Lazer", group: "lifestyle", currentSpent: 400, avgSpent: 320, currentLimit: 300 },
+      { id: "food", name: "Duplicada", group: "essential", currentSpent: 10, avgSpent: 10, currentLimit: 0 }
+    ],
+    goals: [{ name: "Reserva", target: 10000, current: 2000, monthlyContribution: 500 }]
+  });
+  assert.equal(sanitized.ok, true);
+  if (!sanitized.ok) return;
+  assert.equal(sanitized.data.avgIncome, 0);
+  assert.equal(sanitized.data.totalSpent, 1200.46);
+  assert.equal(sanitized.data.categories.length, 2);
+
+  const validated = validateBudgetAdvisorResponse(
+    {
+      resumo: "  Foque em reduzir lazer e definir teto para alimentação. ",
+      taxaPoupancaAlvoPct: 22.4,
+      dicasGerais: ["Defina limites semanais.", "   "],
+      recomendacoes: [
+        { categoryId: "food", suggestedLimit: 450.555, action: "reduce", priority: "high", reason: "Sem limite definido." },
+        { categoryId: "leisure", suggestedLimit: 250, action: "create", priority: "high", reason: "Acima do limite." },
+        { categoryId: "injected-unknown", suggestedLimit: 999, action: "create", priority: "low", reason: "Inválida." }
+      ]
+    },
+    sanitized.data,
+    "2026-12-29T12:00:00.000Z"
+  );
+
+  assert.equal(validated.taxaPoupancaAlvoPct, 22);
+  assert.equal(validated.dicasGerais.length, 1);
+  assert.equal(validated.recomendacoes.length, 2);
+  assert.equal(validated.recomendacoes[0].action, "create");
+  assert.equal(validated.recomendacoes[0].suggestedLimit, 450.56);
+  assert.equal(validated.recomendacoes[1].action, "reduce");
+  assert.equal(validated.recomendacoes[1].categoryName, "Lazer");
+});
+
+test("detectSyncConflict handles cross-device clock skew and own-write server timestamp echo", () => {
+  // Clean device whose local clock is ahead of the other device still pulls changed remoteStamp
+  assert.equal(
+    detectSyncConflict({
+      localExists: true,
+      localHasData: true,
+      localDirty: false,
+      localUpdatedAt: 9000,
+      lastSyncedRemoteStamp: 1000,
+      remoteExists: true,
+      remoteHasData: true,
+      remoteStamp: 2500
+    }).action,
+    "apply-remote"
+  );
+
+  // Own write echoed back with a slightly later serverTimestamp is ignored when clean
+  assert.equal(
+    detectSyncConflict({
+      localExists: true,
+      localHasData: true,
+      localDirty: false,
+      localUpdatedAt: 5000,
+      lastSyncedRemoteStamp: 4900,
+      lastSavedClientUpdatedAt: 5000,
+      remoteExists: true,
+      remoteHasData: true,
+      remoteStamp: 5120,
+      remoteClientUpdatedAt: 5000
+    }).action,
+    "noop"
+  );
+
+  // Own write echoed back while local became dirty again safely pushes local instead of conflicting
+  assert.equal(
+    detectSyncConflict({
+      localExists: true,
+      localHasData: true,
+      localDirty: true,
+      localUpdatedAt: 5500,
+      lastSyncedRemoteStamp: 4900,
+      lastSavedClientUpdatedAt: 5000,
+      remoteExists: true,
+      remoteHasData: true,
+      remoteStamp: 5120,
+      remoteClientUpdatedAt: 5000
+    }).action,
+    "push-local"
+  );
+
+  // Initial sync on clean device with no prior remote cursor pulls non-empty remote
+  assert.equal(
+    detectSyncConflict({
+      localExists: true,
+      localHasData: true,
+      localDirty: false,
+      localUpdatedAt: 9000,
+      lastSyncedRemoteStamp: 0,
+      remoteExists: true,
+      remoteHasData: true,
+      remoteStamp: 2000
+    }).action,
+    "apply-remote"
+  );
+});
+
+test("savingsGoal helpers compute auto/manual progress, history, target line, and deposits accurately", async () => {
+  const {
+    normalizeMonthlySavingsMode,
+    computeMonthlySavingsProgress,
+    computeMonthlySavingsHistory,
+    computeMonthlySavingsTargetLinePct,
+    addMonthlyDeposit
+  } = await import("./savingsGoal");
+
+  assert.equal(normalizeMonthlySavingsMode("manual"), "manual");
+  assert.equal(normalizeMonthlySavingsMode("auto"), "auto");
+  assert.equal(normalizeMonthlySavingsMode("other"), "auto");
+
+  const autoGoal = { id: "ms-1", name: "Economia mensal", target: 1000, kind: "monthly_savings" as const, savingsMode: "auto" as const };
+  const met = computeMonthlySavingsProgress(autoGoal, "2026-12", { period: "2026-12", income: 4000, expenses: 2700 });
+  assert.equal(met.status, "met");
+  assert.equal(met.savedCents, 130000);
+  assert.equal(met.surplusOverTargetCents, 30000);
+  assert.equal(met.remainingCents, 0);
+  assert.equal(met.percent, 130);
+  assert.equal(met.barPercent, 100);
+
+  const partial = computeMonthlySavingsProgress(autoGoal, "2026-12", { period: "2026-12", income: 3000, expenses: 2400 });
+  assert.equal(partial.status, "progress");
+  assert.equal(partial.savedCents, 60000);
+  assert.equal(partial.remainingCents, 40000);
+  assert.equal(partial.percent, 60);
+
+  const deficit = computeMonthlySavingsProgress(autoGoal, "2026-12", { period: "2026-12", income: 2000, expenses: 2450.5 });
+  assert.equal(deficit.status, "deficit");
+  assert.equal(deficit.savedCents, 0);
+  assert.equal(deficit.rawSurplusCents, -45050);
+
+  const noIncome = computeMonthlySavingsProgress(autoGoal, "2026-12", { period: "2026-12", income: null, expenses: 500 });
+  assert.equal(noIncome.status, "no_income");
+
+  const manualGoal = { id: "ms-2", name: "Economia manual", target: 500, kind: "monthly_savings" as const, savingsMode: "manual" as const, monthlyDeposits: { "2026-11": 250 } };
+  const updatedDeposits = addMonthlyDeposit(manualGoal.monthlyDeposits, "2026-11", 12550);
+  assert.equal(updatedDeposits["2026-11"], 375.5);
+  const manualWithDeposits = { ...manualGoal, monthlyDeposits: addMonthlyDeposit(updatedDeposits, "2026-12", 50000) };
+
+  const hist = computeMonthlySavingsHistory(manualWithDeposits, ["2026-10", "2026-11", "2026-12"], (period) => ({ period, income: null, expenses: 0 }), 6);
+  assert.equal(hist.length, 3);
+  assert.equal(hist[0].status, "progress");
+  assert.equal(hist[1].savedCents, 37550);
+  assert.equal(hist[2].status, "met");
+
+  const linePct = computeMonthlySavingsTargetLinePct(hist, 50000);
+  assert.ok(linePct > 0 && linePct <= 100);
+  assert.equal(computeMonthlySavingsTargetLinePct([], 0), 0);
+});
+
+test("budgetAlerts evaluates 80%/100% thresholds in integer cents and deduplicates escalation notifications", async () => {
+  const {
+    evaluateBudgetAlerts,
+    shouldNotifyBudgetEscalation,
+    formatBudgetAlertNotification
+  } = await import("./budgetAlerts");
+
+  // 79.99% stays ok (exact integer check prevents float rounding to 80%)
+  const justBelow = evaluateBudgetAlerts({
+    period: "2026-12",
+    totalLimitCents: 100000,
+    totalSpentCents: 79999,
+    categories: [{ budgetId: "b1", categoryId: "food", categoryName: "Alimentação", limitCents: 100000, spentCents: 79999 }]
+  });
+  assert.equal(justBelow.overallLevel, "ok");
+  assert.equal(justBelow.hasAlerts, false);
+  assert.equal(justBelow.highestLevel, "ok");
+
+  // Exactly 80% triggers warning
+  const atWarning = evaluateBudgetAlerts({
+    period: "2026-12",
+    totalLimitCents: 100000,
+    totalSpentCents: 80000,
+    categories: [{ budgetId: "b1", categoryId: "food", categoryName: "Alimentação", limitCents: 100000, spentCents: 80000 }]
+  });
+  assert.equal(atWarning.overallLevel, "warning");
+  assert.equal(atWarning.warningCount, 1);
+  assert.equal(atWarning.exceededCount, 0);
+  assert.equal(atWarning.hasAlerts, true);
+
+  // Mixed category alerts sort exceeded before warning
+  const mixed = evaluateBudgetAlerts({
+    period: "2026-12",
+    totalLimitCents: 200000,
+    totalSpentCents: 215000,
+    categories: [
+      { budgetId: "b1", categoryId: "leisure", categoryName: "Lazer", limitCents: 50000, spentCents: 45000 },
+      { budgetId: "b2", categoryId: "food", categoryName: "Alimentação", limitCents: 100000, spentCents: 120000 },
+      { budgetId: "b3", categoryId: "home", categoryName: "Moradia", limitCents: 50000, spentCents: 50000 }
+    ]
+  });
+  assert.equal(mixed.overallLevel, "exceeded");
+  assert.equal(mixed.overallReachedExact, false);
+  assert.equal(mixed.totalOverCents, 15000);
+  assert.equal(mixed.exceededCount, 2);
+  assert.equal(mixed.warningCount, 1);
+  assert.equal(mixed.alertCategories[0].categoryId, "food");
+  assert.equal(mixed.alertCategories[1].categoryId, "home");
+  assert.equal(mixed.alertCategories[1].reachedExact, true);
+  assert.equal(mixed.alertCategories[2].categoryId, "leisure");
+
+  // Escalation rules
+  assert.equal(shouldNotifyBudgetEscalation("ok", "warning"), true);
+  assert.equal(shouldNotifyBudgetEscalation("warning", "exceeded"), true);
+  assert.equal(shouldNotifyBudgetEscalation("warning", "warning"), false);
+  assert.equal(shouldNotifyBudgetEscalation("exceeded", "warning"), false);
+
+  const fmt = (cents: number) => `R$ ${(cents / 100).toFixed(2).replace(".", ",")}`;
+  const firstNotice = formatBudgetAlertNotification(atWarning, {}, fmt, "Dezembro de 2026");
+  assert.ok(firstNotice);
+  assert.equal(firstNotice?.level, "warning");
+  assert.match(firstNotice!.message, /80%/);
+
+  // Same level does not re-notify
+  assert.equal(formatBudgetAlertNotification(atWarning, firstNotice!.nextLevels, fmt, "Dezembro de 2026"), null);
+
+  // Escalation to exceeded notifies again
+  const escalated = formatBudgetAlertNotification(mixed, firstNotice!.nextLevels, fmt, "Dezembro de 2026");
+  assert.ok(escalated);
+  assert.equal(escalated?.level, "exceeded");
+  assert.match(escalated!.message, /ultrapassado/i);
+});
+
+test("categoryRules matches accent-insensitively, prioritizes rules over history, and leaves categorized items untouched", async () => {
+  const {
+    normalizeMatchText,
+    matchCategoryRule,
+    suggestCategoryFromHistory,
+    upsertCategoryRule,
+    removeCategoryRule,
+    applyRulesToTransactions,
+    suggestRuleKeyword
+  } = await import("./categoryRules");
+
+  assert.equal(normalizeMatchText("  Café  São  Paulo  "), "cafe sao paulo");
+  assert.equal(suggestRuleKeyword("Relógio 4/5"), "Relógio");
+
+  const valid = new Set(["food", "transport", "leisure"]);
+  let rules = upsertCategoryRule([], { keyword: "cafe", categoryId: "food", natureza: "Essencial", nowMs: 100 });
+  rules = upsertCategoryRule(rules, { keyword: "cafe aeroporto", categoryId: "leisure", nowMs: 200 });
+  rules = upsertCategoryRule(rules, { keyword: "CAFE", categoryId: "food", natureza: "Estilo de vida", nowMs: 300 });
+  assert.equal(rules.length, 2); // deduplicated by normalized keyword
+
+  // Longest matching keyword wins
+  assert.equal(matchCategoryRule("Compra no Café Aeroporto", rules, valid)?.categoryId, "leisure");
+  assert.equal(matchCategoryRule("Café da manhã", rules, valid)?.natureza, "Estilo de vida");
+
+  // Precedence: explicit rule beats history; history fallback uses latest match
+  const history = [
+    { type: "expense", description: "Café da padaria", category: "transport", date: "2026-12-20", createdAt: 10 },
+    { type: "expense", description: "Uber Centro", category: "transport", date: "2026-12-22", createdAt: 20 },
+    { type: "expense", description: "Uber Aeroporto", category: "leisure", date: "2026-12-25", createdAt: 30 }
+  ];
+  const fromRule = suggestCategoryFromHistory("Café expresso", rules, history, valid);
+  assert.equal(fromRule?.source, "rule");
+  assert.equal(fromRule?.categoryId, "food");
+
+  const fromHistory = suggestCategoryFromHistory("Uber", rules, history, valid);
+  assert.equal(fromHistory?.source, "history");
+  assert.equal(fromHistory?.categoryId, "leisure"); // most recent
+
+  // Bulk apply touches only uncategorized expenses
+  const applied = applyRulesToTransactions(
+    [
+      { id: "e1", type: "expense", description: "Café manhã", category: "uncategorized" },
+      { id: "e2", type: "expense", description: "Café almoço", category: "transport" },
+      { id: "e3", type: "income", description: "Reembolso café", category: "" }
+    ],
+    rules,
+    valid
+  );
+  assert.equal(applied.updatedCount, 1);
+  assert.equal(applied.matches[0].id, "e1");
+  assert.equal(applied.matches[0].categoryId, "food");
+
+  const remaining = removeCategoryRule(rules, rules[0].id);
+  assert.equal(remaining.length, 1);
+});
+
+test("filterTransactionsList unclassifiedOnly returns uncategorized or estimated expenses only", async () => {
+  const { filterTransactionsList } = await import("./expenseInsights");
+
+  const candidates = [
+    { id: "u1", period: "2026-12", type: "expense" as const, allocation: "me", categoryId: "uncategorized", bankKey: "itau", amountCents: 1000, searchText: "Sem cat" },
+    { id: "u2", period: "2026-12", type: "expense" as const, allocation: "unknown", categoryId: "food", bankKey: "itau", amountCents: 2000, searchText: "Estimada", isEstimated: true },
+    { id: "u3", period: "2026-12", type: "expense" as const, allocation: "me", categoryId: "food", bankKey: "itau", amountCents: 3000, searchText: "Classificada", isEstimated: false },
+    { id: "u4", period: "2026-12", type: "income" as const, allocation: "me", categoryId: "", bankKey: "itau", amountCents: 4000, searchText: "Receita" }
+  ];
+
+  const result = filterTransactionsList(candidates, { period: "2026-12", unclassifiedOnly: true });
+  assert.equal(result.hasActiveFilters, true);
+  assert.deepEqual(result.items.map((item) => item.id), ["u1", "u2"]);
+});
+
+test("evaluateBudgetAlerts respects custom warningThresholdPct", async () => {
+  const { evaluateBudgetAlerts } = await import("./budgetAlerts");
+
+  const defaultReport = evaluateBudgetAlerts({
+    period: "2026-12",
+    totalLimitCents: 100000,
+    totalSpentCents: 72000,
+    categories: [{ budgetId: "b1", categoryId: "food", categoryName: "Alimentação", limitCents: 100000, spentCents: 72000 }]
+  });
+  assert.equal(defaultReport.overallLevel, "ok");
+
+  const customReport = evaluateBudgetAlerts({
+    period: "2026-12",
+    totalLimitCents: 100000,
+    totalSpentCents: 72000,
+    warningThresholdPct: 70,
+    categories: [{ budgetId: "b1", categoryId: "food", categoryName: "Alimentação", limitCents: 100000, spentCents: 72000 }]
+  });
+  assert.equal(customReport.overallLevel, "warning");
+  assert.equal(customReport.warningCount, 1);
+  assert.equal(customReport.alertCategories[0].level, "warning");
+});
+
+test("investmentAnalytics computes type goals with deadlines, monthly pace, and backward-reconstructed monthly growth series", async () => {
+  const {
+    normalizeInvestmentTypeKey,
+    upsertInvestmentTypeGoal,
+    removeInvestmentTypeGoal,
+    computeInvestmentTypeGoalsProgress,
+    computeInvestmentGrowthSeries
+  } = await import("./investmentAnalytics");
+
+  assert.equal(normalizeInvestmentTypeKey("  Poupança  "), "poupanca");
+  assert.equal(normalizeInvestmentTypeKey("Renda fixa"), "renda fixa");
+
+  // Upsert deduplicates case/accent-insensitively
+  let goals = upsertInvestmentTypeGoal([], {
+    type: "Renda fixa",
+    targetCents: 1000000,
+    dueDate: "2027-06-30",
+    nowMs: 100
+  });
+  goals = upsertInvestmentTypeGoal(goals, {
+    type: "renda fixa",
+    targetCents: 1200000,
+    dueDate: "2027-06-30",
+    note: "Aposentadoria",
+    nowMs: 200
+  });
+  goals = upsertInvestmentTypeGoal(goals, {
+    type: "Reserva",
+    targetCents: 500000,
+    dueDate: "2027-02-28",
+    nowMs: 300
+  });
+  goals = upsertInvestmentTypeGoal(goals, {
+    type: "Poupança",
+    targetCents: 200000,
+    dueDate: "2026-10-15",
+    nowMs: 400
+  });
+  assert.equal(goals.length, 3);
+
+  const progress = computeInvestmentTypeGoalsProgress({
+    assets: [
+      { id: "a1", type: "Renda fixa", valueCents: 600000 },
+      { id: "a2", type: "renda fixa", valueCents: 200000 },
+      { id: "a3", type: "Reserva", valueCents: 550000 },
+      { id: "a4", type: "Poupança", valueCents: 100000 }
+    ],
+    goals,
+    todayIso: "2026-12-30"
+  });
+
+  // Sort order: overdue -> on-track -> no-deadline -> reached
+  assert.deepEqual(progress.map((p) => p.type), ["Poupança", "Renda fixa", "Reserva"]);
+
+  const overdue = progress[0];
+  assert.equal(overdue.status, "overdue");
+  assert.equal(overdue.remainingCents, 100000);
+  assert.equal(overdue.percent, 50);
+  assert.equal(overdue.barPercent, 50);
+
+  const onTrack = progress[1];
+  assert.equal(onTrack.status, "on-track");
+  assert.equal(onTrack.assetCount, 2);
+  assert.equal(onTrack.currentCents, 800000);
+  assert.equal(onTrack.remainingCents, 400000);
+  assert.equal(onTrack.monthsRemaining, 6);
+  assert.equal(onTrack.requiredMonthlyCents, Math.ceil(400000 / 6));
+
+  const reached = progress[2];
+  assert.equal(reached.status, "reached");
+  assert.equal(reached.remainingCents, 0);
+  assert.equal(reached.barPercent, 100);
+  assert.equal(reached.percent, 110);
+
+  const afterRemove = removeInvestmentTypeGoal(goals, "POUPANÇA");
+  assert.equal(afterRemove.length, 2);
+
+  // Growth series reconstructs backwards so final point always equals currentTotalCents
+  const series = computeInvestmentGrowthSeries({
+    currentTotalCents: 1450000,
+    todayIso: "2026-12-30",
+    movements: [
+      { date: "2026-09-10", amountCents: 500000 },
+      { date: "2026-10-15", amountCents: 300000 },
+      { date: "2026-12-05", amountCents: 250000 },
+      { date: "2026-12-20", amountCents: 100000 },
+      { date: "2027-01-10", amountCents: 999999 } // future movement ignored
+    ]
+  });
+  assert.equal(series.hasMultipleMonths, true);
+  assert.deepEqual(series.points.map((p) => p.period), ["2026-09", "2026-10", "2026-11", "2026-12"]);
+  assert.deepEqual(series.points.map((p) => p.balanceCents), [800000, 1100000, 1100000, 1450000]);
+  assert.equal(series.points[3].deltaCents, 350000);
+  assert.equal(series.points[3].movementCount, 2);
+  assert.equal(series.totalGrowthCents, 650000);
+  assert.equal(series.points[2].movementCount, 0); // continuous month gap preserved
+
+  // Empty movements yields single honest current month point
+  const single = computeInvestmentGrowthSeries({
+    currentTotalCents: 250000,
+    movements: [],
+    todayIso: "2026-12-30"
+  });
+  assert.equal(single.hasMultipleMonths, false);
+  assert.equal(single.points.length, 1);
+  assert.equal(single.points[0].balanceCents, 250000);
 });

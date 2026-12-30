@@ -253,7 +253,7 @@ export async function saveFinanceDocument(
   source: FinanceData,
   clientUpdatedAt: number,
   options: { isCreate?: boolean; resetAt?: number } = {}
-): Promise<void> {
+): Promise<{ isCreate: boolean }> {
   const path = financeDocPath(uid);
   const payload = buildFirestoreFinancePayload(source, uid, clientUpdatedAt, options.resetAt || 0);
   const byteSize = estimateUtf8Bytes(payload);
@@ -263,34 +263,66 @@ export async function saveFinanceDocument(
     );
   }
 
+  const ref = financeDocRef(uid);
+  const writeCreate = () =>
+    setDoc(ref, {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+  const writeUpdate = () =>
+    setDoc(
+      ref,
+      {
+        ...payload,
+        updatedAt: serverTimestamp()
+      },
+      { merge: true }
+    );
+
+  const isCreateUpdateMismatch = (err: unknown): boolean => {
+    const code = String((err as { code?: string })?.code || "").toLowerCase();
+    return code === "permission-denied" || code === "already-exists" || code === "not-found";
+  };
+
+  let isCreate = options.isCreate;
   try {
-    const ref = financeDocRef(uid);
-    let isCreate = options.isCreate;
     if (isCreate === undefined) {
-      const existing = await getDoc(ref);
+      const existing = await getDocFromServer(ref);
       isCreate = !existing.exists();
     }
-
     if (isCreate) {
-      await setDoc(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
-      });
+      await writeCreate();
     } else {
-      await setDoc(
-        ref,
-        {
-          ...payload,
-          updatedAt: serverTimestamp()
-        },
-        { merge: true }
-      );
+      await writeUpdate();
     }
+    return { isCreate };
   } catch (error) {
+    // If another device created or deleted the document between our last read and this write,
+    // re-check the server once and retry with the matching create/update semantics.
+    if (isCreateUpdateMismatch(error)) {
+      try {
+        const existing = await getDocFromServer(ref);
+        const serverIsCreate = !existing.exists();
+        if (serverIsCreate !== isCreate) {
+          if (serverIsCreate) {
+            await writeCreate();
+          } else {
+            await writeUpdate();
+          }
+          return { isCreate: serverIsCreate };
+        }
+      } catch (retryError) {
+        handleFirestoreError(
+          retryError,
+          isCreate ? OperationType.CREATE : OperationType.UPDATE,
+          path
+        );
+      }
+    }
     handleFirestoreError(
       error,
-      options.isCreate ? OperationType.CREATE : OperationType.UPDATE,
+      isCreate ? OperationType.CREATE : OperationType.UPDATE,
       path
     );
   }

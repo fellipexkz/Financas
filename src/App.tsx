@@ -44,9 +44,9 @@ function AuthGate() {
   useEffect(() => {
     const prefersQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
     const onSchemeChange = () => {
-      if (!user && !guestMode) applySystemThemePreference();
+      if (!auth.currentUser && !readSavedGuestMode()) applySystemThemePreference();
     };
-    if (!guestMode) {
+    if (!readSavedGuestMode()) {
       applySystemThemePreference();
     }
     prefersQuery?.addEventListener?.("change", onSchemeChange);
@@ -65,7 +65,7 @@ function AuthGate() {
       unsubscribe();
       prefersQuery?.removeEventListener?.("change", onSchemeChange);
     };
-  }, [guestMode, user]);
+  }, []);
 
   const handleContinueLocal = () => {
     saveAccessMode("guest");

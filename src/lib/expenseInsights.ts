@@ -172,6 +172,7 @@ export function computeMonthComparison(
 export interface TransactionFilterCandidate {
   id: string;
   period: string;
+  date?: string;
   type: "expense" | "income";
   allocation: string;
   categoryId: string;
@@ -179,15 +180,19 @@ export interface TransactionFilterCandidate {
   bankKey: string;
   amountCents: number;
   searchText: string;
+  isEstimated?: boolean;
 }
 
 export interface TransactionFilterParams {
   period: string;
   globalSearch?: boolean;
+  dateFrom?: string;
+  dateTo?: string;
   query?: string;
   group?: string;
   category?: string;
   bank?: string;
+  unclassifiedOnly?: boolean;
   minAmountCents?: number | null;
   maxAmountCents?: number | null;
 }
@@ -196,20 +201,32 @@ export interface TransactionFilterResult<T extends TransactionFilterCandidate> {
   items: T[];
   hasActiveFilters: boolean;
   isInvalidRange: boolean;
+  isInvalidDateRange: boolean;
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 /**
- * Pure transaction filter supporting cross-month global search and integer-cent min/max amount range.
+ * Pure transaction filter supporting cross-month global search, custom ISO date range,
+ * and integer-cent min/max amount range.
  */
 export function filterTransactionsList<T extends TransactionFilterCandidate>(
   candidates: ReadonlyArray<T>,
   params: TransactionFilterParams
 ): TransactionFilterResult<T> {
   const globalSearch = Boolean(params.globalSearch);
+  const rawFrom = String(params.dateFrom || "").trim();
+  const rawTo = String(params.dateTo || "").trim();
+  const dateFrom = ISO_DATE_RE.test(rawFrom) ? rawFrom : "";
+  const dateTo = ISO_DATE_RE.test(rawTo) ? rawTo : "";
+  const hasDateRange = Boolean(dateFrom || dateTo);
+  const isInvalidDateRange = Boolean(dateFrom && dateTo && dateFrom > dateTo);
+
   const query = String(params.query || "").trim().toLocaleLowerCase("pt-BR");
   const group = params.group || "todos";
   const category = params.category || "todas";
   const bank = params.bank || "todos";
+  const unclassifiedOnly = Boolean(params.unclassifiedOnly);
   const minCents =
     params.minAmountCents != null && Number.isFinite(params.minAmountCents) && params.minAmountCents >= 0
       ? Math.round(params.minAmountCents)
@@ -222,20 +239,29 @@ export function filterTransactionsList<T extends TransactionFilterCandidate>(
 
   const hasActiveFilters = Boolean(
     globalSearch ||
+      hasDateRange ||
       query ||
       group !== "todos" ||
       category !== "todas" ||
       bank !== "todos" ||
+      unclassifiedOnly ||
       minCents != null ||
       maxCents != null
   );
 
-  if (isInvalidRange) {
-    return { items: [], hasActiveFilters, isInvalidRange: true };
+  if (isInvalidRange || isInvalidDateRange) {
+    return { items: [], hasActiveFilters, isInvalidRange, isInvalidDateRange };
   }
 
   const items = candidates.filter((item) => {
-    if (!globalSearch && item.period !== params.period) return false;
+    if (hasDateRange) {
+      const itemDate = ISO_DATE_RE.test(String(item.date || "")) ? String(item.date) : "";
+      if (!itemDate) return false;
+      if (dateFrom && itemDate < dateFrom) return false;
+      if (dateTo && itemDate > dateTo) return false;
+    } else if (!globalSearch && item.period !== params.period) {
+      return false;
+    }
     if (query && !item.searchText.toLocaleLowerCase("pt-BR").includes(query)) return false;
     if (group !== "todos") {
       if (item.type === "income") {
@@ -249,10 +275,15 @@ export function filterTransactionsList<T extends TransactionFilterCandidate>(
       if (item.categoryId !== category && item.parentCategoryId !== category) return false;
     }
     if (bank !== "todos" && item.bankKey !== bank) return false;
+    if (unclassifiedOnly) {
+      if (item.type !== "expense") return false;
+      const isUncategorized = !item.categoryId || item.categoryId === "uncategorized";
+      if (!isUncategorized && !item.isEstimated) return false;
+    }
     if (minCents != null && item.amountCents < minCents) return false;
     if (maxCents != null && item.amountCents > maxCents) return false;
     return true;
   });
 
-  return { items, hasActiveFilters, isInvalidRange: false };
+  return { items, hasActiveFilters, isInvalidRange: false, isInvalidDateRange: false };
 }

@@ -13,6 +13,19 @@ import type { PWAInstallState } from "../lib/pwaInstall";
 import type { AutoBackupFrequency } from "../lib/backupMeta";
 import type { DriveBackupFile, DriveUploadResult } from "../lib/googleDrive";
 import type { NumericInputKind } from "../lib/inputValidation";
+import type { FinancialReportPayload } from "../lib/pdfReport";
+import type { BudgetAdvisorRequest, BudgetAdvisorResponse } from "../lib/budgetAdvisor";
+import type {
+  MonthlySavingsGoalLike,
+  MonthlySavingsHistoryPoint,
+  MonthlySavingsPeriodSummary,
+  MonthlySavingsProgress
+} from "../lib/savingsGoal";
+import type {
+  BudgetAlertLevel,
+  BudgetAlertsReport,
+  BudgetCategoryInput
+} from "../lib/budgetAlerts";
 import type {
   BankAccountLike,
   CardFunction,
@@ -43,6 +56,20 @@ import type {
   TransactionFilterParams,
   TransactionFilterResult
 } from "../lib/expenseInsights";
+import type {
+  CategoryHistoryEntry,
+  CategoryRule,
+  CategorySuggestion,
+  RuleApplicationEntry,
+  RuleApplicationResult
+} from "../lib/categoryRules";
+import type {
+  InvestmentAssetLike,
+  InvestmentGrowthSeries,
+  InvestmentMovementLike,
+  InvestmentTypeGoal,
+  InvestmentTypeGoalProgress
+} from "../lib/investmentAnalytics";
 import type { FinanceCategory } from "./data";
 
 export interface SyncActionsController {
@@ -64,7 +91,7 @@ export interface FinancasCloudBridge {
     data: FinanceData,
     clientUpdatedAt: number,
     options?: { isCreate?: boolean; resetAt?: number }
-  ) => Promise<void>;
+  ) => Promise<{ isCreate: boolean } | void>;
   subscribeRemote: (
     onData: (
       remote: Record<string, unknown> | null,
@@ -91,9 +118,11 @@ export interface FinancasCloudBridge {
     localDirty: boolean;
     localUpdatedAt: number;
     lastSyncedRemoteStamp: number;
+    lastSavedClientUpdatedAt?: number;
     remoteExists: boolean;
     remoteHasData: boolean;
     remoteStamp: number;
+    remoteClientUpdatedAt?: number;
     remoteResetAt?: number;
   }) => InitialSyncDecision;
   computeSnapshotSummary: (
@@ -274,6 +303,93 @@ export interface FinancasCloudBridge {
     candidates: ReadonlyArray<T>,
     params: TransactionFilterParams
   ) => TransactionFilterResult<T>;
+  downloadFinancialReportPdf?: (
+    report: FinancialReportPayload,
+    filenameSlug?: string
+  ) => Promise<string>;
+  fetchBudgetRecommendations?: (
+    payload: BudgetAdvisorRequest
+  ) => Promise<BudgetAdvisorResponse>;
+  computeMonthlySavingsProgress?: (
+    goal: MonthlySavingsGoalLike,
+    period: string,
+    summary: MonthlySavingsPeriodSummary | null | undefined
+  ) => MonthlySavingsProgress;
+  computeMonthlySavingsHistory?: (
+    goal: MonthlySavingsGoalLike,
+    periods: string[],
+    summaryByPeriod: (period: string) => MonthlySavingsPeriodSummary | null | undefined,
+    maxMonths?: number
+  ) => MonthlySavingsHistoryPoint[];
+  computeMonthlySavingsTargetLinePct?: (
+    history: MonthlySavingsHistoryPoint[],
+    targetCents: number
+  ) => number;
+  addMonthlyDeposit?: (
+    existingDeposits: Record<string, number> | null | undefined,
+    period: string,
+    amountCents: number
+  ) => Record<string, number>;
+  evaluateBudgetAlerts?: (input: {
+    period: string;
+    totalLimitCents: number;
+    totalSpentCents: number;
+    categories: BudgetCategoryInput[];
+    warningThresholdPct?: number;
+  }) => BudgetAlertsReport;
+  formatBudgetAlertNotification?: (
+    report: BudgetAlertsReport,
+    previousLevels: Record<string, BudgetAlertLevel>,
+    formatMoney: (cents: number) => string,
+    monthLabel: string
+  ) => { message: string; level: BudgetAlertLevel; nextLevels: Record<string, BudgetAlertLevel> } | null;
+  normalizeMatchText?: (value: unknown) => string;
+  matchCategoryRule?: (
+    description: string,
+    rules: ReadonlyArray<CategoryRule> | null | undefined,
+    validCategoryIds?: ReadonlySet<string>
+  ) => CategoryRule | null;
+  suggestCategoryFromHistory?: (
+    description: string,
+    rules: ReadonlyArray<CategoryRule> | null | undefined,
+    history: ReadonlyArray<CategoryHistoryEntry> | null | undefined,
+    validCategoryIds?: ReadonlySet<string>
+  ) => CategorySuggestion | null;
+  upsertCategoryRule?: (
+    existingRules: ReadonlyArray<CategoryRule> | null | undefined,
+    input: { keyword: string; categoryId: string; natureza?: string; id?: string; nowMs?: number }
+  ) => CategoryRule[];
+  removeCategoryRule?: (
+    existingRules: ReadonlyArray<CategoryRule> | null | undefined,
+    ruleId: string
+  ) => CategoryRule[];
+  applyRulesToTransactions?: (
+    entries: ReadonlyArray<RuleApplicationEntry> | null | undefined,
+    rules: ReadonlyArray<CategoryRule> | null | undefined,
+    validCategoryIds?: ReadonlySet<string>
+  ) => RuleApplicationResult;
+  suggestRuleKeyword?: (description: string) => string;
+  DEFAULT_INVESTMENT_TYPES?: ReadonlyArray<string>;
+  normalizeInvestmentTypeKey?: (raw: unknown) => string;
+  upsertInvestmentTypeGoal?: (
+    existing: ReadonlyArray<InvestmentTypeGoal> | null | undefined,
+    input: { type: string; targetCents: number; dueDate?: string; note?: string; nowMs?: number }
+  ) => InvestmentTypeGoal[];
+  removeInvestmentTypeGoal?: (
+    existing: ReadonlyArray<InvestmentTypeGoal> | null | undefined,
+    typeOrKey: string
+  ) => InvestmentTypeGoal[];
+  computeInvestmentTypeGoalsProgress?: (input: {
+    assets: ReadonlyArray<InvestmentAssetLike> | null | undefined;
+    goals: ReadonlyArray<InvestmentTypeGoal> | null | undefined;
+    todayIso: string;
+  }) => InvestmentTypeGoalProgress[];
+  computeInvestmentGrowthSeries?: (input: {
+    currentTotalCents: number;
+    movements: ReadonlyArray<InvestmentMovementLike> | null | undefined;
+    todayIso: string;
+    maxMonths?: number;
+  }) => InvestmentGrowthSeries;
 }
 
 import { mountFinancasApp as rawMountFinancasApp } from "./engine.js";
