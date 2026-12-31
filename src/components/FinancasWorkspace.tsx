@@ -62,7 +62,6 @@ import {
 } from "../lib/pwaInstall";
 import {
   computeDueAlerts,
-  computeMonthlyCalendar,
   diffDaysISO,
   formatDueRelativeLabel
 } from "../lib/commitments";
@@ -70,14 +69,6 @@ import {
   computeMonthComparison,
   filterTransactionsList
 } from "../lib/expenseInsights";
-import { downloadFinancialReportPdf } from "../lib/pdfReport";
-import { fetchBudgetRecommendations } from "../lib/budgetAdvisor";
-import {
-  addMonthlyDeposit,
-  computeMonthlySavingsHistory,
-  computeMonthlySavingsProgress,
-  computeMonthlySavingsTargetLinePct
-} from "../lib/savingsGoal";
 import {
   evaluateBudgetAlerts,
   formatBudgetAlertNotification
@@ -91,14 +82,7 @@ import {
   suggestRuleKeyword,
   upsertCategoryRule
 } from "../lib/categoryRules";
-import {
-  DEFAULT_INVESTMENT_TYPES,
-  computeInvestmentGrowthSeries,
-  computeInvestmentTypeGoalsProgress,
-  normalizeInvestmentTypeKey,
-  removeInvestmentTypeGoal,
-  upsertInvestmentTypeGoal
-} from "../lib/investmentAnalytics";
+import { BrandMarkIcon } from "./BrandMarkIcon";
 import {
   mountFinancasApp,
   type FinancasCloudBridge,
@@ -442,15 +426,16 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       diffDaysISO,
       formatDueRelativeLabel,
       computeDueAlerts,
-      computeMonthlyCalendar,
       computeMonthComparison,
       filterTransactionsList,
-      downloadFinancialReportPdf,
-      fetchBudgetRecommendations,
-      computeMonthlySavingsProgress,
-      computeMonthlySavingsHistory,
-      computeMonthlySavingsTargetLinePct,
-      addMonthlyDeposit,
+      downloadFinancialReportPdf: async (report, filenameSlug) => {
+        const mod = await import("../lib/pdfReport");
+        return mod.downloadFinancialReportPdf(report, filenameSlug);
+      },
+      fetchBudgetRecommendations: async (payload) => {
+        const mod = await import("../lib/budgetAdvisor");
+        return mod.fetchBudgetRecommendations(payload);
+      },
       evaluateBudgetAlerts,
       formatBudgetAlertNotification,
       normalizeMatchText,
@@ -459,13 +444,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       upsertCategoryRule,
       removeCategoryRule,
       applyRulesToTransactions,
-      suggestRuleKeyword,
-      DEFAULT_INVESTMENT_TYPES,
-      normalizeInvestmentTypeKey,
-      upsertInvestmentTypeGoal,
-      removeInvestmentTypeGoal,
-      computeInvestmentTypeGoalsProgress,
-      computeInvestmentGrowthSeries
+      suggestRuleKeyword
     };
 
     const cleanup = mountFinancasApp(bridge);
@@ -601,7 +580,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
           <div className="sidebar-brand-row">
             <a className="brand" href="#" aria-label="Finanças, visão geral" title="Finanças" data-page="overview">
               <span className="brand-mark" aria-hidden="true">
-                <span className="material-symbols-outlined app-icon" aria-hidden="true">account_balance_wallet</span>
+                <BrandMarkIcon />
               </span>
               <span className="brand-copy">
                 <strong>Finanças</strong>
@@ -733,7 +712,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
                 {isGuest ? (
                   <span className="material-symbols-outlined" aria-hidden="true">hard_drive</span>
                 ) : user?.photoURL ? (
-                  <img src={user.photoURL} alt="" referrerPolicy="no-referrer" />
+                  <img src={user.photoURL} alt="" loading="lazy" decoding="async" width="36" height="36" referrerPolicy="no-referrer" />
                 ) : (
                   initials
                 )}
@@ -835,7 +814,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
 
             <a className="mobile-top-brand" href="#" data-page="overview" aria-label="Finanças, visão geral">
               <span className="brand-mark" aria-hidden="true">
-                <span className="material-symbols-outlined app-icon" aria-hidden="true">account_balance_wallet</span>
+                <BrandMarkIcon />
               </span>
               <strong>Finanças</strong>
             </a>
@@ -856,7 +835,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
                   {isGuest ? (
                     <span className="material-symbols-outlined" aria-hidden="true">person</span>
                   ) : user?.photoURL ? (
-                    <img src={user.photoURL} alt="" referrerPolicy="no-referrer" />
+                    <img src={user.photoURL} alt="" loading="lazy" decoding="async" width="36" height="36" referrerPolicy="no-referrer" />
                   ) : (
                     initials
                   )}

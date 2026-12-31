@@ -1260,7 +1260,7 @@ export function mountFinancasApp(cloudBridge) {
     const isDark = effectiveTheme === "dark";
     const src = isDark ? logo.dark : logo.light;
     const variantClass = isDark ? logo.darkClass : logo.lightClass;
-    return `<span class="account-mark bank-logo-mark ${variantClass}"><img class="bank-logo-image" src="${src}" alt="Logo ${esc(logo.label)}" decoding="async"></span>`;
+    return `<span class="account-mark bank-logo-mark ${variantClass}"><img class="bank-logo-image" src="${src}" alt="Logo ${esc(logo.label)}" loading="lazy" decoding="async" width="28" height="28"></span>`;
   }
 
   function bankSelectOptions(selected = "") {
@@ -3694,31 +3694,7 @@ export function mountFinancasApp(cloudBridge) {
       ${buildExpensesDetailCardHtml(period)}`;
   }
 
-  function renderPaymentTable(items) {
-    if (!items.length) return `<div class="empty-state"><span class="empty-art">${icon("calendar")}</span><h3>Nenhum pagamento neste mês</h3><p>Cadastre uma conta ou fatura para acompanhar o vencimento e o status de pagamento.</p><button class="button button-primary" data-action="add-payment">${icon("plus")} Adicionar pagamento</button></div>`;
-    const rows = items.map((item) => {
-      const status = dueStatus(item);
-      const raw = Number(item.amount || 0);
-      const included = effectivePayment(item);
-      if (item.virtual) {
-        const isVirtualInvoice = Boolean(item.cardId);
-        const pill = isVirtualInvoice && !item.projected ? statusPill("Em aberto", "") : statusPill("Previsto", "projected");
-        const link = isVirtualInvoice
-          ? `<button class="card-link" data-tab="invoices">Ver faturas</button>`
-          : `<button class="card-link" data-tab="installments">Ver parcelas</button>`;
-        return `<tr><td>${esc(item.monthOnly ? shortMonthText(periodOf(item.dueDate), true) : dateText(item.dueDate))}</td><td><strong>${esc(item.name)}</strong><span class="sub-cell">${esc(item.account)}</span></td><td class="amount-cell">${money(included)}</td><td>${pill}</td><td class="amount-cell">${link}</td></tr>`;
-      }
-      const paidFromNote = item.paid && item.paidFromLabel ? `<span class="sub-cell is-paid-from">Paga via ${esc(item.paidFromLabel)}${item.paidAt ? ` · ${esc(dateText(item.paidAt))}` : ""}</span>` : "";
-      return `<tr>
-        <td class="payment-date"><span class="date-day">${esc(fromISO(item.dueDate)?.toLocaleDateString("pt-BR", { day: "2-digit" }) || "—")}</span><span class="date-month">${esc(dateText(item.dueDate))}</span></td>
-        <td><strong>${esc(item.name)}</strong><span class="sub-cell">${esc(item.account || "Sem conta")}</span>${item.autoCardInvoice ? '<span class="sub-cell">Gerada automaticamente pelas compras no cartão</span>' : ""}${paidFromNote}</td>
-        <td class="amount-cell"><span class="split-amount"><strong>${money(included)}</strong>${item.projected ? `<small>Inclui parcelas previstas</small>` : raw !== included ? `<small>do original <em>${money(raw)}</em></small>` : ""}</span></td>
-        <td>${statusPill(status[0], status[1])}</td>
-        <td><div class="table-actions">${item.paid ? `<button class="button button-quiet" data-action="reopen-payment" data-id="${esc(item.id)}">${icon("undo")} Reabrir</button>` : `<button class="button button-quiet is-pay-cta" data-action="open-pay-payment" data-id="${esc(item.id)}">${icon("check")} Pagar</button>`}${item.autoCardInvoice ? "" : `<button class="small-action" data-action="edit-payment" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-payment" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.name)}">${icon("trash")}</button>`}</div></td>
-      </tr>`;
-    }).join("");
-    return `<div class="table-wrap"><table><thead><tr><th>Vencimento</th><th>Conta / compromisso</th><th>Valor previsto</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
-  }
+  // renderPaymentTable moved to ./panels/commitmentsPanel.js (lazy-loaded)
 
   function cardInvoiceSummary(month, cardId) {
     const invoices = month.invoices.filter(item => item.cardId === cardId);
@@ -3757,219 +3733,13 @@ export function mountFinancasApp(cloudBridge) {
     return item.projected ? "Com parcelas previstas" : item.historical ? "Histórica importada" : item.paid ? "Paga" : "Em aberto";
   }
 
-  function renderInvoiceHistory() {
-    const periods = invoiceHistoryPeriods();
-
-    if (!periods.includes(view.invoiceHistoryMonth)) view.invoiceHistoryMonth = periods.find(month => month >= view.invoiceHistoryMonth) || periods.at(-1) || periodOf(localToday());
-    const invoices = commitmentsFor(view.invoiceHistoryMonth).invoices;
-    const totalCents = invoices.reduce((sum, item) => sum + toCents(effectivePayment(item)), 0);
-    const openCents = invoices.filter((item) => !item.paid).reduce((sum, item) => sum + toCents(effectivePayment(item)), 0);
-    const rows = invoices.map((item) => {
-      const card = data.creditLimits.find((entry) => entry.id === item.cardId);
-      const label = invoiceStatusLabel(item);
-      const status = item.historicalPaidOverride ? "paid" : (item.projected || item.historical ? "neutral" : item.paid ? "paid" : "");
-      const isRealPayment = Boolean(item.id && !item.virtual && data.payments.some((p) => p.id === item.id));
-      const invRef = isRealPayment ? `payment:${item.id}` : `key:${item.invoiceKey || historicalInvoiceKey(item, view.invoiceHistoryMonth)}`;
-      const isPaid = Boolean(item.paid && !item.historical) || Boolean(item.historicalPaidOverride);
-      const actionBtn = isPaid
-        ? `<button type="button" class="button button-quiet invoice-pay-btn is-reopen" data-action="reopen-invoice" data-id="${esc(invRef)}" data-choice-value="${esc(view.invoiceHistoryMonth)}">Reabrir</button>`
-        : `<button type="button" class="button button-light invoice-pay-btn" data-action="mark-invoice-paid" data-id="${esc(invRef)}" data-choice-value="${esc(view.invoiceHistoryMonth)}">${icon("check")} Marcar paga</button>`;
-      return `<tr><td>${esc(item.monthOnly ? shortMonthText(view.invoiceHistoryMonth, true) : dateText(item.dueDate))}</td><td><strong>${esc(card?.cardName || item.name)}</strong><span class="sub-cell">${esc(bankName(card?.bankId || item.bankId, item.account))}</span></td><td class="amount-cell">${money(fromCents(toCents(effectivePayment(item))))}</td><td>${statusPill(label, status)}</td><td class="invoice-action-cell">${actionBtn}</td></tr>`;
-    }).join("");
-    return `${invoices.length ? `<div class="toolbar">${monthNavigationMarkup(view.invoiceHistoryMonth, "invoice-history", "Mês do histórico de faturas", periods)}</div>` : ""}${invoices.length ? `<div class="summary-strip"><div class="summary-mini"><span>Faturas no período</span><strong>${invoices.length}</strong></div><div class="summary-mini"><span>Total registrado ou projetado</span><strong>${money(fromCents(totalCents))}</strong></div><div class="summary-mini"><span>Em aberto</span><strong>${money(fromCents(openCents))}</strong></div></div>${collapsibleTableCard({
-      key: "invoices",
-      title: "Histórico de faturas",
-      subtitle: `${monthText(view.invoiceHistoryMonth, true)} · marque faturas antigas ou abertas como pagas em 1 clique.`,
-      compactSubtitle: `${invoices.length} ${invoices.length === 1 ? "fatura" : "faturas"} em ${shortMonthText(view.invoiceHistoryMonth, true)}`,
-      metricLabel: "Total",
-      metricValue: money(fromCents(totalCents)),
-      sectionClass: "",
-      bodyHtml: `<div class="table-wrap"><table><thead><tr><th>Vencimento</th><th>Cartão</th><th>Valor da fatura</th><th>Status</th><th>Ação</th></tr></thead><tbody>${rows}</tbody></table></div>`
-    })}` : `<section class="card empty-state invoice-empty"><span class="empty-art">${icon("calendar")}</span><h3>Nenhum registro de fatura encontrado para este período</h3><p>As faturas serão acumuladas automaticamente a partir das compras registradas em cada cartão.</p></section>`}`;
-  }
+  // renderInvoiceHistory moved to ./panels/commitmentsPanel.js (lazy-loaded)
 
   function invoiceHistoryPeriods() {
     return periodsAvailable().filter(period => commitmentsFor(period).invoices.length > 0);
   }
 
-  function renderReceivablesCharts(totals) {
-    const paidCents = Math.max(0, toCents(totals.all) - toCents(totals.open));
-    const openCents = Math.max(0, toCents(totals.open));
-    const statusSegs = [
-      { key: "paid", label: "Já recebido", valueCents: paidCents, color: "#2c8a7a" },
-      { key: "open", label: "Em aberto", valueCents: openCents, color: "#d2a25c" }
-    ];
-    const byPerson = new Map();
-    for (const item of totals.openItems || []) {
-      const person = String(item.person || "Sem nome").trim() || "Sem nome";
-      byPerson.set(person, (byPerson.get(person) || 0) + toCents(item.amount || 0));
-    }
-    const debtors = [...byPerson.entries()]
-      .map(([label, valueCents]) => ({ label, valueCents }))
-      .sort((a, b) => b.valueCents - a.valueCents)
-      .slice(0, 6);
-    const maxDebtor = Math.max(1, ...debtors.map((d) => d.valueCents));
-    return `<div class="grid analytics-grid section-gap">
-      <section class="card">
-        <div class="card-header"><div><h3 class="card-title">Status dos reembolsos</h3><p class="card-subtitle">Comparação entre valores já recebidos e pendentes.</p></div></div>
-        ${paidCents > 0 || openCents > 0 ? stackedRatioBarMarkup(statusSegs, "Status dos valores a receber") : `<div class="empty-inline">Sem valores registrados.</div>`}
-      </section>
-      <section class="card">
-        <div class="card-header"><div><h3 class="card-title">Maiores valores em aberto</h3><p class="card-subtitle">Agrupado por pessoa pendente.</p></div></div>
-        ${debtors.length ? debtors.map((d) => `<div class="analytics-row"><div><strong>${esc(d.label)}</strong><span><b>${formatPct(openCents > 0 ? (d.valueCents / openCents) * 100 : 0)}</b> · ${money(fromCents(d.valueCents))}</span></div><div class="progress-track"><div class="progress-fill warm" style="width:${(d.valueCents / maxDebtor) * 100}%"></div></div></div>`).join("") : `<div class="empty-inline">Todos os reembolsos estão quitados.</div>`}
-      </section>
-    </div>`;
-  }
-
-  function renderReceivables() {
-    const totals = receiveTotals();
-    if (!data.receivables.length) return `<div class="empty-state"><span class="empty-art">${icon("coins")}</span><h3>Nenhum valor a receber</h3><p>Adicione um reembolso ou uma despesa dividida para acompanhar o que falta voltar para você.</p><button class="button button-primary" data-action="add-receivable">${icon("plus")} Adicionar valor</button></div>`;
-    const filters = [{ id: "pending", label: "Pendentes" }, { id: "paid", label: "Pagos" }, { id: "all", label: "Todos" }];
-    const filteredReceivables = data.receivables.filter((item) => view.receivableFilter === "all"
-      || (view.receivableFilter === "paid" ? item.paid : !item.paid));
-    const rows = [...filteredReceivables].sort((a, b) => Number(a.paid) - Number(b.paid) || a.person.localeCompare(b.person, "pt-BR")).map((item) => `<tr>
-      <td><strong>${esc(item.person)}</strong></td><td>${esc(item.description || "Reembolso")}</td>
-      <td class="amount-cell">${money(item.amount)}</td><td>${item.dueDate ? esc(dateText(item.dueDate)) : "<span class='sub-cell'>Sem vencimento</span>"}</td>
-      <td>${item.paid ? statusPill("Pago", "paid") : statusPill("Em aberto", "")}</td>
-      <td><div class="table-actions"><button class="button button-quiet" data-action="toggle-receivable" data-id="${esc(item.id)}">${item.paid ? icon("undo") : icon("check")} ${item.paid ? "Reabrir" : "Recebido"}</button><button class="small-action" data-action="edit-receivable" data-id="${esc(item.id)}" aria-label="Editar valor a receber">${icon("edit")}</button><button class="small-action danger" data-action="delete-receivable" data-id="${esc(item.id)}" aria-label="Excluir valor a receber">${icon("trash")}</button></div></td>
-    </tr>`).join("");
-    return `<div class="summary-strip"><div class="summary-mini"><span>Em aberto</span><strong>${money(totals.open)}</strong></div><div class="summary-mini"><span>Total registrado</span><strong>${money(totals.all)}</strong></div><div class="summary-mini"><span>Registros pendentes</span><strong>${totals.openItems.length}</strong></div></div>
-      ${renderReceivablesCharts(totals)}
-      ${collapsibleTableCard({
-        key: "receivables",
-        title: "Reembolsos e despesas divididas",
-        subtitle: "Valores já recebidos ficam no histórico e saem do total em aberto.",
-        compactSubtitle: `${filteredReceivables.length} ${filteredReceivables.length === 1 ? "registro" : "registros"}`,
-        metricLabel: "Em aberto",
-        metricValue: money(totals.open),
-        headerAction: `<button class="button button-light" data-action="add-receivable">${icon("plus")} Adicionar</button>`,
-        topContent: `<div class="tabs receivable-filters" role="tablist" aria-label="Filtrar valores a receber">${filters.map((filter) => `<button class="tab-button ${view.receivableFilter === filter.id ? "active" : ""}" type="button" data-receivable-filter="${filter.id}">${filter.label}</button>`).join("")}</div>`,
-        bodyHtml: rows ? `<div class="table-wrap"><table><thead><tr><th>Pessoa</th><th>Descrição</th><th>Valor</th><th>Prazo</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-inline">Nenhum valor ${view.receivableFilter === "paid" ? "pago" : "pendente"} neste filtro.</div>`
-      })}
-      <div class="note-inline section-gap">${icon("info")}<span>O total registrado é ${money(totals.all)}. Desse valor, ${money(totals.open)} ainda está pendente.</span></div>`;
-  }
-
-  function renderInstallments() {
-    const active = data.installments.filter((item) => item.remainingCount > 0);
-    const period = view.planMonth;
-    const monthly = installmentMonthlyTotal(period);
-    const rows = data.installments.length ? data.installments.map((item) => {
-      const closed = !item.remainingCount;
-      return `<tr>
-        <td data-label="Compra"><strong>${esc(item.name)}</strong><span class="sub-cell">${esc(item.account || "Sem cartão")}</span></td>
-        <td data-label="Restantes" class="amount-cell">${item.remainingCount || 0} ${item.remainingCount === 1 ? "parcela" : "parcelas"}</td>
-        <td data-label="Parcela" class="amount-cell">${money(item.monthlyAmount || 0)}</td>
-        <td data-label="Saldo restante" class="amount-cell">${money(item.remainingAmount || 0)}</td>
-        <td data-label="Responsável">${esc(item.owner || "Eu")}${item.owner && item.owner !== "Eu" ? `<span class="sub-cell">terceiro</span>` : ""}</td>
-        <td data-label="Período">${closed ? statusPill("Encerrado", "neutral") : `${esc(monthText(item.firstDueMonth, true))} — ${esc(monthText(item.endMonth, true))}`}</td>
-        <td data-label="Ações"><div class="table-actions">${closed ? "" : `<button class="button button-quiet" data-action="pay-installment" data-id="${esc(item.id)}">${icon("check")} Marcar paga</button>`}<button class="small-action" data-action="edit-installment" data-id="${esc(item.id)}" aria-label="Editar parcela">${icon("edit")}</button><button class="small-action danger" data-action="delete-installment" data-id="${esc(item.id)}" aria-label="Excluir parcela">${icon("trash")}</button></div></td>
-      </tr>`;
-    }).join("") : "";
-    const periods = [...new Set([...periodsAvailable(), period])].sort();
-    const monthlyValues = periods.filter(month => month >= period).map((item) => ({ period: item, total: installmentMonthlyTotal(item) }));
-    const maximum = Math.max(1, ...monthlyValues.map((item) => item.total));
-    const projection = monthlyValues.filter((item) => item.total > 0).map((item) => `<div class="month-plan"><span class="month-plan-label">${esc(shortMonthText(item.period, true))}</span><div class="month-plan-track"><div class="month-plan-fill" style="width:${(item.total / maximum) * 100}%"></div></div><span class="month-plan-value">${money(item.total)}</span></div>`).join("") || `<div class="empty-inline">Nenhuma parcela prevista neste intervalo.</div>`;
-    const byCard = new Map();
-    const cardPalette = ["#8e7cc3", "#2c8a7a", "#5d8fc4", "#d2a25c", "#e5a184", "#69a891"];
-    for (const item of active) {
-      const card = item.cardId ? data.creditLimits.find((c) => c.id === item.cardId) : null;
-      const label = card ? (card.cardName || bankName(card.bankId, card.name)) : (item.account || "Sem cartão vinculado");
-      const cur = byCard.get(label) || { label, valueCents: 0, count: 0, color: cardPalette[byCard.size % cardPalette.length] };
-      cur.valueCents += toCents(item.remainingAmount || 0);
-      cur.count += 1;
-      byCard.set(label, cur);
-    }
-    const cardShares = chartShares([...byCard.values()]);
-    const maxCardCents = Math.max(1, ...cardShares.items.map((c) => c.valueCents));
-    const cardBreakdown = cardShares.items.length
-      ? cardShares.items.map((c) => `<div class="analytics-row"><div><span class="cat-row-title"><i style="background:${esc(c.color)}" aria-hidden="true"></i><strong>${esc(c.label)}</strong></span><span>${c.count} · <b>${formatPct(c.percent)}</b> · ${money(fromCents(c.valueCents))}</span></div><div class="progress-track"><div class="progress-fill" style="width:${(c.valueCents / maxCardCents) * 100}%;background:${esc(c.color)}"></div></div></div>`).join("")
-      : `<div class="empty-inline">Nenhum saldo futuro ativo por cartão.</div>`;
-    return `<div class="installment-hero"><div class="installment-total"><span class="mini-label">Parcelas restantes listadas</span><strong>${money(installmentTotal())}</strong><small>${active.length} parcelamentos em andamento · ${money(installmentPersonalTotal())} associados a você</small></div><div class="monthly-commitment"><span class="mini-label">Compromisso em ${esc(monthText(period, true))}</span><strong>${money(monthly)}</strong><div class="select-wrap"><select class="select-compact" id="plan-month" aria-label="Mês de projeção">${periods.map((item) => `<option value="${item}" ${item === period ? "selected" : ""}>${esc(monthText(item, true))}</option>`).join("")}</select></div></div></div>
-      <div class="grid dashboard-grid"><section class="card"><div class="card-header"><div><h3 class="card-title">Parcelas por mês</h3><p class="card-subtitle">Projeção a partir de ${esc(monthText(period, true))}.</p></div></div>${projection}</section><section class="card"><div class="card-header"><div><h3 class="card-title">Saldo futuro por cartão</h3><p class="card-subtitle">Concentração das parcelas em aberto por cartão.</p></div></div>${cardBreakdown}<div class="callout section-gap"><strong>Não some esse valor às faturas previstas.</strong><br>As parcelas já fazem parte dos valores de cartão.</div></section></div>
-      ${collapsibleTableCard({
-        key: "installments",
-        title: "Parcelamentos",
-        subtitle: `${active.length} em andamento${data.installments.length > active.length ? ` · ${data.installments.length - active.length} encerrado(s)` : ""}`,
-        metricLabel: "Saldo futuro",
-        metricValue: money(installmentTotal()),
-        headerAction: `<button class="button button-light" data-action="add-installment">${icon("plus")} Adicionar parcela</button>`,
-        sectionClass: "installment-list section-gap",
-        bodyHtml: rows ? `<div class="table-wrap"><table><thead><tr><th>Compra</th><th>Restantes</th><th>Por mês</th><th>Valor futuro</th><th>Responsável</th><th>Período</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-inline" style="padding:24px">Nenhum parcelamento cadastrado.</div>`
-      })}`;
-  }
-
-  function renderCommitments() {
-    const tab = view.commitmentTab;
-    const tabAction = (key, label, iconKey) => `<button class="tab-button ${tab === key ? "active" : ""}" data-tab="${key}">${icon(iconKey)}<span>${label}</span></button>`;
-    let body = "";
-    let action = "";
-    if (tab === "payments") {
-      const allPeriods = periodsAvailable().filter(month => paymentsFor(month).length);
-      if (!allPeriods.includes(view.commitmentMonth) && allPeriods.length) view.commitmentMonth = allPeriods[0];
-      const paymentPeriods = allPeriods.length ? allPeriods : [addMonths(periodOf(localToday()), 1)];
-      const ambiguousManualInvoices = data.payments.filter((payment) => !payment.cardId && !payment.autoCardInvoice
-        && periodOf(payment.dueDate) === view.commitmentMonth
-        && data.creditLimits.some((card) => data.creditLimits.filter((other) => other.bankId === card.bankId).length > 1
-          && bankKey(payment.account) === bankKey(bankName(card.bankId, card.name))
-          && data.payments.some((invoice) => invoice.autoCardInvoice && invoice.cardId === card.id
-            && periodOf(invoice.dueDate) === periodOf(payment.dueDate))
-          && (/fatura/i.test(payment.name || "") || bankKey(payment.name) === bankKey(bankName(card.bankId, card.name)))));
-      const totals = paymentTotals(view.commitmentMonth);
-      const payments = paymentsFor(view.commitmentMonth);
-      const todayIso = localToday();
-      let paidCents = 0;
-      let overdueCents = 0;
-      let openCents = 0;
-      for (const item of payments) {
-        const val = Math.max(0, toCents(effectivePayment(item)));
-        if (item.paid) paidCents += val;
-        else if (!item.virtual && item.dueDate && item.dueDate < todayIso) overdueCents += val;
-        else openCents += val;
-      }
-      const statusSegs = [
-        { key: "paid", label: "Pago", valueCents: paidCents, color: "#2c8a7a" },
-        { key: "open", label: "Em aberto", valueCents: openCents, color: "#5d8fc4" },
-        { key: "overdue", label: "Vencido", valueCents: overdueCents, color: "#c85e54" }
-      ];
-      const statusChart = (paidCents + openCents + overdueCents) > 0
-        ? `<section class="card section-gap"><div class="card-header"><div><h3 class="card-title">Status dos pagamentos do mês</h3><p class="card-subtitle">Proporção quitada, a vencer e em atraso em ${esc(monthText(view.commitmentMonth, true))}.</p></div></div>${stackedRatioBarMarkup(statusSegs, "Status dos pagamentos do mês")}</section>`
-        : "";
-      action = `<button class="button button-primary" data-action="add-payment">${icon("plus")} Novo pagamento</button>`;
-      body = `<div class="toolbar"><div class="toolbar-group"><div class="select-wrap"><select class="select-compact" id="commitment-month" aria-label="Mês de vencimento">${paymentPeriods.map((period) => `<option value="${period}" ${period === view.commitmentMonth ? "selected" : ""}>${esc(monthText(period, true))}</option>`).join("")}</select></div></div></div>
-        ${renderDueAlertBanner({ compact: false })}
-        <div class="summary-strip"><div class="summary-mini"><span>Previsão líquida do mês</span><strong>${money(totals.planned)}</strong></div><div class="summary-mini"><span>Em aberto</span><strong>${money(totals.open)}</strong></div><div class="summary-mini"><span>Já pagos</span><strong>${money(totals.paid)}</strong></div></div>
-        ${statusChart}
-        ${ambiguousManualInvoices.length ? `<div class="note-inline section-gap warning">${icon("info")}<span>${ambiguousManualInvoices.length} fatura(s) manual(is) sem cartão coincide(m) com faturas automáticas em um banco com vários cartões. Confira se os registros representam a mesma fatura para não contar o valor duas vezes.</span></div>` : ""}
-        ${collapsibleTableCard({
-          key: "payments",
-          title: "Contas e faturas",
-          subtitle: "Ordenadas pela data de vencimento.",
-          compactSubtitle: `${payments.length} ${payments.length === 1 ? "item" : "itens"} em ${shortMonthText(view.commitmentMonth, true)}`,
-          metricLabel: "Em aberto",
-          metricValue: money(totals.open),
-          sectionClass: "payment-list section-gap",
-          bodyHtml: renderPaymentTable(payments)
-        })}`;
-    } else if (tab === "calendar") {
-      action = `<button class="button button-primary" data-action="add-payment">${icon("plus")} Novo pagamento</button>`;
-      body = renderCalendarTab();
-    } else if (tab === "invoices") {
-      action = "";
-      body = renderInvoiceHistory();
-    } else if (tab === "recurring") {
-      action = `<button class="button button-primary" data-action="add-recurring">${icon("plus")} Nova recorrência</button>`;
-      body = renderRecurringExpenses();
-    } else if (tab === "receivables") {
-      action = `<button class="button button-primary" data-action="add-receivable">${icon("plus")} Novo valor</button>`;
-      body = renderReceivables();
-    } else {
-      action = `<button class="button button-primary" data-action="add-installment">${icon("plus")} Nova parcela</button>`;
-      body = renderInstallments();
-    }
-    return `<section class="page-intro"><div><h2>Compromissos</h2><p>Pagamentos, reembolsos e parcelas futuras em áreas separadas.</p></div><div class="page-intro-actions">${action}</div></section>
-      <div class="commitment-head"><div class="tabs" role="tablist" aria-label="Tipo de compromisso">${tabAction("payments", "Pagamentos", "event-note")}${tabAction("calendar", "Calendário", "calendar")}${tabAction("invoices", "Faturas", "receipt")}${tabAction("recurring", "Recorrências", "recurring")}${tabAction("receivables", "A receber", "payments")}${tabAction("installments", "Parcelas", "calendar")}</div></div>
-      ${body}`;
-  }
+  // renderReceivablesCharts, renderReceivables, renderInstallments, renderCommitments moved to ./panels/commitmentsPanel.js (lazy-loaded)
 
   function dueAlertsForNow(windowDays = 7) {
     const todayIso = localToday();
@@ -4052,141 +3822,7 @@ export function mountFinancasApp(cloudBridge) {
     return `${sign}${Math.round(abs)}`;
   }
 
-  function renderCalendarTab() {
-    const todayIso = localToday();
-    const periods = calendarPeriodsAvailable();
-    if (!periods.includes(view.calendarMonth)) view.calendarMonth = periodOf(todayIso);
-    const period = view.calendarMonth;
-    const incomes = data.transactions.filter((item) => item.type === "income" && periodOf(item.date) === period);
-    const cal = cloudBridge.computeMonthlyCalendar
-      ? cloudBridge.computeMonthlyCalendar({
-          period,
-          todayIso,
-          payments: data.payments,
-          recurringExpenses: data.recurringExpenses,
-          incomes,
-          receivables: data.receivables
-        })
-      : { period, daysInMonth: 30, weeks: [], cells: [], totalPaymentsCents: 0, openPaymentsCents: 0, paidPaymentsCents: 0, overduePaymentsCents: 0, totalRecurringCents: 0, totalIncomeCents: 0, totalReceivableCents: 0, netRealCents: 0, eventDaysCount: 0 };
-
-    if (!view.calendarSelectedDay || periodOf(view.calendarSelectedDay) !== period) {
-      const todayCell = cal.cells.find((cell) => cell.isToday);
-      const firstEventCell = cal.cells.find((cell) => cell.inMonth && cell.events.length > 0);
-      view.calendarSelectedDay = todayCell?.date || firstEventCell?.date || `${period}-01`;
-    }
-    const selectedCell = cal.cells.find((cell) => cell.inMonth && cell.date === view.calendarSelectedDay) || cal.cells.find((cell) => cell.inMonth) || null;
-    const weekdays = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
-
-    const cellsHtml = cal.cells.map((cell) => {
-      const isSelected = selectedCell && cell.date === selectedCell.date;
-      const dots = [];
-      if (cell.hasOverdue) dots.push('<i class="cal-dot is-overdue" title="Vencida"></i>');
-      if (cell.hasOpenPayment) dots.push('<i class="cal-dot is-open" title="A pagar"></i>');
-      if (cell.hasPaidPayment) dots.push('<i class="cal-dot is-paid" title="Pago"></i>');
-      if (cell.hasRecurring) dots.push('<i class="cal-dot is-recurring" title="Recorrência projetada"></i>');
-      if (cell.hasIncome) dots.push('<i class="cal-dot is-income" title="Receita"></i>');
-      if (cell.hasReceivable) dots.push('<i class="cal-dot is-receivable" title="A receber"></i>');
-      const totalOutCents = cell.paymentCents + cell.recurringCents;
-      const amountHint = cell.incomeCents > 0 && totalOutCents === 0
-        ? `<span class="cal-amt is-income">+${moneyCompact(fromCents(cell.incomeCents))}</span>`
-        : totalOutCents > 0
-          ? `<span class="cal-amt ${cell.hasOverdue ? "is-overdue" : "is-expense"}">${moneyCompact(fromCents(totalOutCents))}</span>`
-          : cell.receivableCents > 0
-            ? `<span class="cal-amt is-receivable">+${moneyCompact(fromCents(cell.receivableCents))}</span>`
-            : "";
-      const classes = [
-        "cal-cell",
-        cell.inMonth ? "in-month" : "is-outside",
-        cell.isToday ? "is-today" : "",
-        isSelected ? "is-selected" : "",
-        cell.events.length ? "has-events" : ""
-      ].filter(Boolean).join(" ");
-      if (!cell.inMonth) {
-        return `<div class="${classes}" aria-hidden="true"><span class="cal-day">${cell.day}</span></div>`;
-      }
-      const ariaEvents = cell.events.length ? `${cell.events.length} evento(s)` : "sem eventos";
-      return `<button type="button" class="${classes}" data-calendar-day="${cell.date}" aria-label="${esc(dateText(cell.date))}, ${ariaEvents}" aria-pressed="${isSelected ? "true" : "false"}">
-        <span class="cal-day">${cell.day}</span>
-        ${amountHint}
-        ${dots.length ? `<span class="cal-dots" aria-hidden="true">${dots.join("")}</span>` : ""}
-      </button>`;
-    }).join("");
-
-    const detailItems = selectedCell?.events.length
-      ? selectedCell.events.map((ev) => {
-          let badge = "";
-          let cta = "";
-          let tone = "is-open";
-          if (ev.kind === "payment") {
-            if (ev.status === "paid") {
-              badge = statusPill("Pago", "paid");
-              tone = "is-paid";
-              cta = `<button type="button" class="button button-quiet" data-action="reopen-payment" data-id="${esc(ev.id)}">${icon("undo")} Reabrir</button>`;
-            } else {
-              badge = statusPill(ev.status === "overdue" ? "Vencido" : "A pagar", "");
-              tone = ev.status === "overdue" ? "is-overdue" : "is-open";
-              cta = `<button type="button" class="button button-quiet is-pay-cta" data-action="open-pay-payment" data-id="${esc(ev.id)}">${icon("check")} Pagar</button>`;
-            }
-          } else if (ev.kind === "recurring") {
-            badge = statusPill("Recorrência", "projected");
-            tone = "is-recurring";
-            cta = `<button type="button" class="card-link" data-page="commitments" data-tab="recurring">Ver</button>`;
-          } else if (ev.kind === "income") {
-            badge = statusPill("Receita", "paid");
-            tone = "is-income";
-          } else {
-            badge = ev.status === "paid" ? statusPill("Recebido", "paid") : statusPill("A receber", "projected");
-            tone = "is-receivable";
-            cta = ev.status === "paid"
-              ? ""
-              : `<button type="button" class="button button-quiet" data-action="toggle-receivable" data-id="${esc(ev.id)}">${icon("check")} Recebido</button>`;
-          }
-          const prefix = ev.kind === "income" || ev.kind === "receivable" ? "+" : "−";
-          return `<li class="cal-event-row ${tone}">
-            <div class="cal-event-info">
-              <div class="cal-event-title"><strong>${esc(ev.title)}</strong>${badge}</div>
-              <small>${esc(ev.subtitle)}</small>
-            </div>
-            <div class="cal-event-right">
-              <span class="cal-event-amount ${ev.kind === "income" || ev.kind === "receivable" ? "is-income" : ""}">${prefix}${money(fromCents(ev.amountCents))}</span>
-              ${cta}
-            </div>
-          </li>`;
-        }).join("")
-      : `<div class="empty-inline cal-empty-day">Nenhum vencimento ou receita nesta data.</div>`;
-
-    return `<div class="toolbar"><div class="toolbar-group">${monthNavigationMarkup(period, "calendar", "Mês do calendário", periods)}</div></div>
-      <div class="summary-strip metrics-four">
-        <div class="summary-mini"><span>A pagar no mês</span><strong>${money(fromCents(cal.openPaymentsCents))}</strong></div>
-        <div class="summary-mini"><span>Já pagos</span><strong>${money(fromCents(cal.paidPaymentsCents))}</strong></div>
-        <div class="summary-mini"><span>Receitas registradas</span><strong>${money(fromCents(cal.totalIncomeCents))}</strong></div>
-        <div class="summary-mini"><span>Recorrências proj.</span><strong>${money(fromCents(cal.totalRecurringCents))}</strong></div>
-      </div>
-      <div class="cal-layout section-gap">
-        <section class="card cal-card">
-          <div class="card-header">
-            <div><h3 class="card-title">${esc(monthText(period, true))}</h3><p class="card-subtitle">${cal.eventDaysCount} ${cal.eventDaysCount === 1 ? "dia com movimentação" : "dias com movimentação"} · toque em um dia para ver detalhes.</p></div>
-          </div>
-          <div class="cal-weekdays" aria-hidden="true">${weekdays.map((w) => `<span>${w}</span>`).join("")}</div>
-          <div class="cal-grid" role="grid" aria-label="Calendário de ${esc(monthText(period, true))}">${cellsHtml}</div>
-          <div class="cal-legend" aria-label="Legenda do calendário">
-            <span><i class="cal-dot is-overdue"></i> Vencida</span>
-            <span><i class="cal-dot is-open"></i> A pagar</span>
-            <span><i class="cal-dot is-paid"></i> Pago</span>
-            <span><i class="cal-dot is-income"></i> Receita</span>
-            <span><i class="cal-dot is-recurring"></i> Recorrente (proj.)</span>
-            <span><i class="cal-dot is-receivable"></i> A receber</span>
-          </div>
-        </section>
-        <section class="card cal-detail-card">
-          <div class="card-header">
-            <div><h3 class="card-title">${selectedCell ? esc(dateText(selectedCell.date)) : "Selecione um dia"}</h3><p class="card-subtitle">${selectedCell?.isToday ? "Hoje · " : ""}${selectedCell?.events.length || 0} ${(selectedCell?.events.length || 0) === 1 ? "evento" : "eventos"} neste dia</p></div>
-            <button type="button" class="button button-light" data-action="add-payment">${icon("plus")} Conta</button>
-          </div>
-          <ul class="cal-event-list">${detailItems}</ul>
-        </section>
-      </div>`;
-  }
+  // renderCalendarTab moved to ./panels/commitmentsPanel.js (lazy-loaded)
 
   function renderCardUtilizationChart() {
     const creditCards = data.creditLimits.filter((c) => cardSupportsCredit(c) && toCents(c.total || 0) > 0);
@@ -4345,123 +3981,7 @@ export function mountFinancasApp(cloudBridge) {
     </section>`;
   }
 
-  function renderInvestmentExtraCharts(liquid, nonCash) {
-    const liqCents = Math.max(0, toCents(liquid || 0));
-    const nonCashCents = Math.max(0, toCents(nonCash || 0));
-    const mixSegs = [
-      { key: "liquid", label: "Liquidez (contas e carteira)", valueCents: liqCents, color: "#5d8fc4" },
-      { key: "assets", label: "Ativos fora dos saldos", valueCents: nonCashCents, color: "#8e7cc3" }
-    ];
-    const hasMix = liqCents > 0 || nonCashCents > 0;
-    const sortedMov = [...(data.investmentHistory || [])]
-      .filter((entry) => validISODate(entry.date))
-      .sort((a, b) => a.date.localeCompare(b.date));
-    const byDate = new Map();
-    const entriesByDate = new Map();
-    for (const entry of sortedMov) {
-      byDate.set(entry.date, (byDate.get(entry.date) || 0) + Number(entry.amountCents || 0));
-      const list = entriesByDate.get(entry.date) || [];
-      list.push(entry);
-      entriesByDate.set(entry.date, list);
-    }
-    const dates = [...byDate.keys()];
-    const rawDeltas = dates.map((d) => byDate.get(d));
-    const cumSeries = rawDeltas.reduce((arr, v, idx) => { arr.push(Math.max(0, (arr[idx - 1] || 0) + v)); return arr; }, []);
-    const hasEvolution = dates.length >= 2 && cumSeries.some((v) => v > 0);
-    const totalDeltaCents = hasEvolution ? (cumSeries.at(-1) || 0) - (cumSeries[0] || 0) : 0;
-    const totalDeltaSign = totalDeltaCents === 0 ? "" : totalDeltaCents > 0 ? "+" : "−";
-    const totalDeltaClass = totalDeltaCents > 0 ? "is-pos" : totalDeltaCents < 0 ? "is-neg" : "";
-    const evoSummaryHtml = hasEvolution
-      ? `<div class="inv-evo-summary">
-          <span class="inv-evo-stat">Atual <strong>${money(fromCents(cumSeries.at(-1) || 0))}</strong></span>
-          <span class="inv-evo-stat-sep" aria-hidden="true">·</span>
-          <span class="inv-evo-stat">No período <strong class="inv-evo-delta ${totalDeltaClass}">${totalDeltaSign}${money(fromCents(Math.abs(totalDeltaCents)))}</strong></span>
-        </div>`
-      : "";
-    let evolutionMarkup = `<div class="empty-inline">Registre ao menos 2 movimentações em datas diferentes para acompanhar a evolução.</div>`;
-    if (hasEvolution) {
-      const W = 460;
-      const H = 156;
-      const padX = 12;
-      const padY = 16;
-      const axisMax = chartNiceMaxCents(Math.max(...cumSeries));
-      const geom = chartLineGeom(cumSeries, W, H, axisMax, padX, padY);
-      const lastIdx = dates.length - 1;
-      const firstLabel = dateText(dates[0]);
-      const midLabel = dates.length >= 3 ? dateText(dates[Math.floor(lastIdx / 2)]) : "";
-      const lastLabel = dateText(dates[lastIdx]);
-      const pointData = dates.map((date, idx) => {
-        const dayEntries = entriesByDate.get(date) || [];
-        const dayDeltaCents = rawDeltas[idx] || 0;
-        const assetNames = [...new Set(dayEntries.map((e) => e.assetName).filter(Boolean))];
-        const detail = dayEntries.length === 1
-          ? [dayEntries[0].assetName, dayEntries[0].type, dayEntries[0].description].filter(Boolean).join(" · ")
-          : `${dayEntries.length} movimentações${assetNames.length ? ` · ${assetNames.slice(0, 2).join(", ")}${assetNames.length > 2 ? ` +${assetNames.length - 2}` : ""}` : ""}`;
-        return {
-          idx,
-          date,
-          cumCents: cumSeries[idx] || 0,
-          dayDeltaCents,
-          detail,
-          xPct: (geom.points[idx].x / W) * 100,
-          yPct: (geom.points[idx].y / H) * 100
-        };
-      });
-      const readoutHtml = (p) => {
-        const sign = p.dayDeltaCents === 0 ? "" : p.dayDeltaCents > 0 ? "+" : "−";
-        const deltaClass = p.dayDeltaCents > 0 ? "is-pos" : p.dayDeltaCents < 0 ? "is-neg" : "";
-        return `<strong>${esc(dateText(p.date))}</strong> · Acumulado <b>${money(fromCents(p.cumCents))}</b> · Dia <span class="trend-readout-delta ${deltaClass}">${sign}${money(fromCents(Math.abs(p.dayDeltaCents)))}</span>${p.detail ? ` · <span class="inv-evo-detail">${esc(p.detail)}</span>` : ""}`;
-      };
-      const hitWidth = Math.min(28, Math.max(8, 100 / Math.max(1, dates.length)));
-      const hitsMarkup = pointData.map((p) => {
-        const isSelected = p.idx === lastIdx;
-        const posEdge = p.idx === 0 ? "is-first" : p.idx === lastIdx ? "is-last" : "";
-        const valText = formatAxisMoney(fromCents(p.cumCents));
-        const sign = p.dayDeltaCents === 0 ? "" : p.dayDeltaCents > 0 ? "+" : "−";
-        const aria = `${dateText(p.date)}: acumulado ${money(fromCents(p.cumCents))}, movimentação ${sign}${money(fromCents(Math.abs(p.dayDeltaCents)))}${p.detail ? `, ${p.detail}` : ""}`;
-        return `<button type="button" class="inv-evo-hit ${isSelected ? "is-selected" : ""} ${posEdge}" style="left:${p.xPct.toFixed(2)}%;width:${hitWidth.toFixed(2)}%" data-inv-evo-hit="${p.idx}" data-inv-evo-readout-html="${esc(readoutHtml(p))}" aria-label="${esc(aria)}" aria-pressed="${isSelected ? "true" : "false"}">
-          <span class="inv-evo-guide" aria-hidden="true"></span>
-          <span class="inv-evo-dot" style="top:${p.yPct.toFixed(2)}%" aria-hidden="true"></span>
-          <em class="inv-evo-val" style="top:${p.yPct.toFixed(2)}%" aria-hidden="true">${esc(valText)}</em>
-        </button>`;
-      }).join("");
-      const defPt = pointData[lastIdx];
-      evolutionMarkup = `<div class="line-chart-wrap inv-evo-wrap" role="group" aria-label="Evolução acumulada das movimentações de investimentos">
-        <div class="axis-bar-y line-y"><span>${esc(formatAxisMoney(fromCents(axisMax)))}</span><span>${esc(formatAxisMoney(fromCents(axisMax / 2)))}</span><span>R$ 0</span></div>
-        <div class="line-chart-stage inv-evo-stage">
-          <div class="inv-evo-plot">
-            <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="line-chart-svg">
-              <defs>
-                <linearGradient id="inv-evo-grad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" class="inv-evo-stop-top" />
-                  <stop offset="100%" class="inv-evo-stop-bottom" />
-                </linearGradient>
-              </defs>
-              <line x1="0" y1="${padY}" x2="${W}" y2="${padY}" class="svg-gridline" />
-              <line x1="0" y1="${H / 2}" x2="${W}" y2="${H / 2}" class="svg-gridline" />
-              <line x1="0" y1="${H - padY}" x2="${W}" y2="${H - padY}" class="svg-gridline" />
-              <path d="${geom.areaPath}" class="svg-area-invest inv-evo-area" />
-              <path d="${geom.linePath}" class="svg-line-invest" />
-            </svg>
-            <div class="inv-evo-overlay">${hitsMarkup}</div>
-          </div>
-          <div class="line-chart-xaxis"><span>${esc(firstLabel)}</span>${midLabel ? `<span>${esc(midLabel)}</span>` : ""}<span>${esc(lastLabel)}</span></div>
-        </div>
-      </div>
-      <div class="trend-readout inv-evo-readout" data-inv-evo-readout aria-live="polite">${readoutHtml(defPt)}</div>`;
-    }
-    if (!hasMix && !hasEvolution) return "";
-    return `<div class="grid analytics-grid section-gap">
-      <section class="card">
-        <div class="card-header"><div><h3 class="card-title">Liquidez vs. Ativos</h3><p class="card-subtitle">Equilíbrio entre dinheiro em conta e ativos separados.</p></div></div>
-        ${hasMix ? stackedRatioBarMarkup(mixSegs, "Proporção entre liquidez e ativos fora dos saldos") : `<div class="empty-inline">Sem saldos ou ativos cadastrados.</div>`}
-      </section>
-      <section class="card" data-inv-evo-card>
-        <div class="card-header inv-evo-header"><div><h3 class="card-title">Evolução das movimentações</h3><p class="card-subtitle">Saldo acumulado com base no histórico lançado. Passe o mouse ou toque para detalhar.</p></div>${evoSummaryHtml}</div>
-        ${evolutionMarkup}
-      </section>
-    </div>`;
-  }
+  // renderInvestmentExtraCharts moved to ./panels/investmentsPanel.js (lazy-loaded)
 
   function investmentTypeOptions() {
     const base = Array.isArray(cloudBridge.DEFAULT_INVESTMENT_TYPES) && cloudBridge.DEFAULT_INVESTMENT_TYPES.length
@@ -4480,240 +4000,7 @@ export function mountFinancasApp(cloudBridge) {
     return base;
   }
 
-  function renderInvestmentGrowthLineChart() {
-    if (typeof cloudBridge.computeInvestmentGrowthSeries !== "function") return "";
-    const currentTotalCents = Math.max(0, toCents(investmentTotal()));
-    const movements = data.investmentHistory || [];
-    if (currentTotalCents <= 0 && !movements.length) {
-      return `<section class="card section-gap inv-growth-card" data-inv-growth-card>
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">Patrimônio acumulado por mês</h3>
-            <p class="card-subtitle">Acompanhe a evolução mensal do seu patrimônio investido.</p>
-          </div>
-        </div>
-        <div class="empty-inline">Adicione um ativo e registre movimentações para visualizar a curva de crescimento mensal.</div>
-      </section>`;
-    }
-    const series = cloudBridge.computeInvestmentGrowthSeries({
-      currentTotalCents,
-      movements,
-      todayIso: localToday(),
-      maxMonths: 24
-    });
-    const points = series.points || [];
-    if (!points.length) return "";
-    const lastIdx = points.length - 1;
-    const growthSign = series.totalGrowthCents === 0 ? "" : series.totalGrowthCents > 0 ? "+" : "−";
-    const growthClass = series.totalGrowthCents > 0 ? "is-pos" : series.totalGrowthCents < 0 ? "is-neg" : "";
-    const growthPctLabel = series.totalGrowthPct != null
-      ? ` (${growthSign}${Math.abs(series.totalGrowthPct).toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%)`
-      : "";
-    const W = 680;
-    const H = 192;
-    const padX = points.length === 1 ? W / 2 : 18;
-    const padY = 20;
-    const axisMax = chartNiceMaxCents(Math.max(100, series.maxBalanceCents));
-    const vals = points.map((p) => p.balanceCents);
-    const geom = points.length >= 2
-      ? chartLineGeom(vals, W, H, axisMax, padX, padY)
-      : {
-          points: [{ x: W / 2, y: H - padY - ((vals[0] / Math.max(1, axisMax)) * (H - padY * 2)) }],
-          linePath: "",
-          areaPath: ""
-        };
-    const monthReadoutHtml = (p) => {
-      const sign = p.deltaCents === 0 ? "" : p.deltaCents > 0 ? "+" : "−";
-      const dClass = p.deltaCents > 0 ? "is-pos" : p.deltaCents < 0 ? "is-neg" : "";
-      const momText = p.momPct != null
-        ? ` (${sign}${Math.abs(p.momPct).toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%)`
-        : "";
-      const movText = p.movementCount === 0
-        ? "Sem movimentações no mês"
-        : `${p.movementCount} ${p.movementCount === 1 ? "movimentação" : "movimentações"}`;
-      return `<strong>${esc(monthText(p.period, true))}</strong> · Saldo acumulado <b>${money(fromCents(p.balanceCents))}</b> · No mês <span class="trend-readout-delta ${dClass}">${sign}${money(fromCents(Math.abs(p.deltaCents)))}${esc(momText)}</span> · <span class="inv-growth-mov-count">${esc(movText)}</span>`;
-    };
-    const hitWidth = points.length === 1 ? 26 : Math.min(20, Math.max(5.5, 100 / Math.max(1, points.length)));
-    const hitsMarkup = points.map((p, idx) => {
-      const gp = geom.points[idx];
-      const xPct = (gp.x / W) * 100;
-      const yPct = (gp.y / H) * 100;
-      const isSelected = idx === lastIdx;
-      const posEdge = points.length > 1 ? (idx === 0 ? "is-first" : idx === lastIdx ? "is-last" : "") : "";
-      const sign = p.deltaCents === 0 ? "" : p.deltaCents > 0 ? "+" : "−";
-      const aria = `${monthText(p.period, true)}: patrimônio acumulado ${money(fromCents(p.balanceCents))}, variação mensal ${sign}${money(fromCents(Math.abs(p.deltaCents)))}`;
-      return `<button type="button" class="inv-growth-hit ${isSelected ? "is-selected" : ""} ${posEdge}" style="left:${xPct.toFixed(2)}%;width:${hitWidth.toFixed(2)}%" data-inv-growth-hit="${idx}" data-inv-growth-readout-html="${esc(monthReadoutHtml(p))}" aria-label="${esc(aria)}" aria-pressed="${isSelected ? "true" : "false"}">
-        <span class="inv-growth-guide" aria-hidden="true"></span>
-        <span class="inv-growth-dot" style="top:${yPct.toFixed(2)}%" aria-hidden="true"></span>
-        <em class="inv-growth-val" style="top:${yPct.toFixed(2)}%" aria-hidden="true">${esc(formatAxisMoney(fromCents(p.balanceCents)))}</em>
-      </button>`;
-    }).join("");
-    const maxLabels = 7;
-    const step = points.length <= maxLabels ? 1 : Math.ceil((points.length - 1) / (maxLabels - 1));
-    const labelIndices = new Set([0, lastIdx]);
-    for (let i = 0; i < points.length; i += step) labelIndices.add(i);
-    const xLabels = points.map((p, idx) => {
-      if (!labelIndices.has(idx)) return "";
-      const xPct = (geom.points[idx].x / W) * 100;
-      const alignClass = points.length > 1 ? (idx === 0 ? "is-start" : idx === lastIdx ? "is-end" : "") : "";
-      return `<span class="inv-growth-x-tick ${alignClass}" style="left:${xPct.toFixed(2)}%">${esc(shortMonthText(p.period, points.length > 10 || p.period.slice(0, 4) !== points[lastIdx].period.slice(0, 4)))}</span>`;
-    }).join("");
-    const defPt = points[lastIdx];
-    const singleNote = !series.hasMultipleMonths
-      ? `<p class="inv-growth-note">${icon("info")}<span>Até o momento há registros apenas em ${esc(monthText(defPt.period, true))}. Conforme você lançar aportes ou ajustes em outros meses, a linha de crescimento histórico será preenchida automaticamente.</span></p>`
-      : "";
-    return `<section class="card section-gap inv-growth-card" data-inv-growth-card>
-      <div class="card-header inv-growth-header">
-        <div>
-          <h3 class="card-title">Patrimônio acumulado por mês</h3>
-          <p class="card-subtitle">Evolução consolidada dos seus investimentos ao final de cada mês. Toque ou passe o mouse nos pontos.</p>
-        </div>
-        <div class="inv-growth-summary">
-          <div class="inv-growth-kpi">
-            <span>Atual</span>
-            <strong>${money(fromCents(series.currentTotalCents))}</strong>
-          </div>
-          ${series.hasMultipleMonths ? `<div class="inv-growth-kpi">
-            <span>No período</span>
-            <strong class="inv-growth-delta ${growthClass}">${growthSign}${money(fromCents(Math.abs(series.totalGrowthCents)))}${esc(growthPctLabel)}</strong>
-          </div>` : ""}
-        </div>
-      </div>
-      <div class="line-chart-wrap inv-growth-wrap" role="group" aria-label="Gráfico interativo do patrimônio acumulado por mês">
-        <div class="axis-bar-y line-y">
-          <span>${esc(formatAxisMoney(fromCents(axisMax)))}</span>
-          <span>${esc(formatAxisMoney(fromCents(axisMax / 2)))}</span>
-          <span>R$ 0</span>
-        </div>
-        <div class="inv-growth-stage">
-          <div class="inv-growth-plot">
-            <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="line-chart-svg">
-              <defs>
-                <linearGradient id="inv-growth-grad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" class="inv-growth-stop-top" />
-                  <stop offset="100%" class="inv-growth-stop-bottom" />
-                </linearGradient>
-              </defs>
-              <line x1="0" y1="${padY}" x2="${W}" y2="${padY}" class="svg-gridline" />
-              <line x1="0" y1="${H / 2}" x2="${W}" y2="${H / 2}" class="svg-gridline" />
-              <line x1="0" y1="${H - padY}" x2="${W}" y2="${H - padY}" class="svg-gridline" />
-              ${geom.areaPath ? `<path d="${geom.areaPath}" class="inv-growth-area" />` : ""}
-              ${geom.linePath ? `<path d="${geom.linePath}" class="inv-growth-line" />` : ""}
-            </svg>
-            <div class="inv-growth-overlay">${hitsMarkup}</div>
-          </div>
-          <div class="inv-growth-xaxis" aria-hidden="true">${xLabels}</div>
-        </div>
-      </div>
-      <div class="trend-readout inv-growth-readout" data-inv-growth-readout aria-live="polite">${monthReadoutHtml(defPt)}</div>
-      ${singleNote}
-    </section>`;
-  }
-
-  function renderInvestmentTypeGoalsSection(values) {
-    if (typeof cloudBridge.computeInvestmentTypeGoalsProgress !== "function") return "";
-    const progressList = cloudBridge.computeInvestmentTypeGoalsProgress({
-      assets: values.map((item) => ({ id: item.id, name: item.name, type: item.type, value: item.value })),
-      goals: investmentTypeGoals,
-      todayIso: localToday()
-    });
-    const statusLabel = (s) => s === "reached" ? "Meta atingida" : s === "overdue" ? "Prazo vencido" : s === "on-track" ? "Em andamento" : "Sem prazo";
-    const cardsMarkup = progressList.map((g) => {
-      const pctText = g.percent.toLocaleString("pt-BR", { minimumFractionDigits: g.percent % 1 === 0 ? 0 : 1, maximumFractionDigits: 1 });
-      const dueLabel = g.dueDate ? `Prazo: ${dateText(g.dueDate)}` : "Sem prazo definido";
-      const paceText = g.status === "reached"
-        ? "Objetivo concluído com o saldo atual."
-        : g.status === "overdue"
-          ? `Faltam ${money(fromCents(g.remainingCents))} · prazo encerrado.`
-          : g.requiredMonthlyCents != null
-            ? `Faltam ${money(fromCents(g.remainingCents))} · ritmo sugerido de ${money(fromCents(g.requiredMonthlyCents))}/mês (${g.monthsRemaining} ${g.monthsRemaining === 1 ? "mês" : "meses"}).`
-            : `Faltam ${money(fromCents(g.remainingCents))} para atingir o alvo.`;
-      return `<article class="inv-goal-card is-${esc(g.status)}">
-        <div class="inv-goal-top">
-          <div class="inv-goal-heading">
-            <div class="inv-goal-title-row">
-              <h4>${esc(g.type)}</h4>
-              <span class="inv-goal-status is-${esc(g.status)}">${esc(statusLabel(g.status))}</span>
-            </div>
-            <span class="inv-goal-sub">${g.assetCount} ${g.assetCount === 1 ? "ativo" : "ativos"} · ${esc(dueLabel)}</span>
-          </div>
-          <div class="inv-goal-actions">
-            <button type="button" class="small-action" data-action="edit-investment-type-goal" data-id="${esc(g.typeKey)}" aria-label="Editar meta de ${esc(g.type)}">${icon("edit")}</button>
-            <button type="button" class="small-action danger" data-action="delete-investment-type-goal" data-id="${esc(g.typeKey)}" aria-label="Excluir meta de ${esc(g.type)}">${icon("trash")}</button>
-          </div>
-        </div>
-        <div class="inv-goal-values">
-          <strong>${money(fromCents(g.currentCents))}</strong>
-          <span>de ${money(fromCents(g.targetCents))}</span>
-          <em class="inv-goal-pct is-${esc(g.status)}">${esc(pctText)}%</em>
-        </div>
-        <div class="inv-goal-track" role="progressbar" aria-label="Progresso da meta de ${esc(g.type)}" aria-valuenow="${Math.round(g.barPercent)}" aria-valuemin="0" aria-valuemax="100">
-          <span class="inv-goal-fill is-${esc(g.status)}" style="width:${g.barPercent.toFixed(1)}%"></span>
-        </div>
-        <p class="inv-goal-pace">${esc(paceText)}</p>
-        ${g.note ? `<p class="inv-goal-note">${esc(g.note)}</p>` : ""}
-      </article>`;
-    }).join("");
-
-    const usedTypes = [...new Set(values.map((item) => String(item.type || "Investimento").trim()).filter(Boolean))];
-    const quickSuggestions = (usedTypes.length ? usedTypes : ["Reserva", "Renda fixa", "Poupança"]).slice(0, 3);
-    const emptyMarkup = `<div class="inv-goals-empty">
-      <div class="inv-goals-empty-copy">
-        <strong>Defina metas e prazos por tipo de ativo</strong>
-        <p>Acompanhe barras de progresso dedicadas para Reserva, Renda fixa, Ações ou outros tipos e veja quanto falta por mês.</p>
-      </div>
-      <div class="inv-goals-quick">
-        ${quickSuggestions.map((t) => `<button type="button" class="button button-light" data-action="add-investment-type-goal" data-id="${esc(t)}">${icon("plus")} ${esc(t)}</button>`).join("")}
-      </div>
-    </div>`;
-
-    return `<section class="card section-gap inv-goals-section">
-      <div class="card-header inv-goals-header">
-        <div>
-          <h3 class="card-title">Metas e prazos por tipo</h3>
-          <p class="card-subtitle">Barras de progresso dedicadas comparando o saldo atual de cada tipo com o valor alvo e prazo desejado.</p>
-        </div>
-        <button type="button" class="button button-primary" data-action="add-investment-type-goal">${icon("plus")} Definir meta</button>
-      </div>
-      ${progressList.length ? `<div class="inv-goals-grid">${cardsMarkup}</div>` : emptyMarkup}
-    </section>`;
-  }
-
-  function renderInvestments() {
-    const assets = data.investmentAccounts;
-    const movements = [...(data.investmentHistory || [])].reverse().sort((a, b) => b.date.localeCompare(a.date));
-    const historyRows = movements.map(entry => `<tr><td>${esc(dateText(entry.date))}</td><td>${esc(entry.assetName)}</td><td>${esc(entry.type)}</td><td>${esc(entry.description)}</td><td class="amount-cell">${money(fromCents(entry.amountCents))}</td></tr>`).join("");
-    const values = assets.map((item) => ({ ...item, value: investmentValue(item) }));
-    const groups = [...new Set(values.map((item) => item.institutionId || data.banks.find((bank) => bankKey(bank.name) === bankKey(item.institution))?.id || "sem-banco"))].map((bankId) => {
-      const groupItems = values.filter((item) => (item.institutionId || data.banks.find((bank) => bankKey(bank.name) === bankKey(item.institution))?.id || "sem-banco") === bankId);
-      const label = bankId === "sem-banco" ? "Sem banco vinculado" : bankName(bankId);
-      const total = sumMoney(groupItems, (item) => item.value);
-      const rows = groupItems.map((item) => `<article class="investment-card"><div class="investment-top"><span class="metric-icon blue">${icon("trend")}</span><div class="investment-actions"><button class="small-action" data-action="edit-investment" data-id="${esc(item.id)}" aria-label="Editar ${esc(item.name)}">${icon("edit")}</button>${item.linkedBalanceId ? "" : `<button class="small-action danger" data-action="delete-investment" data-id="${esc(item.id)}" aria-label="Excluir ${esc(item.name)}">${icon("trash")}</button>`}</div></div><span class="investment-kind">${esc(item.type || "Investimento")}</span><h3>${esc(item.name)}</h3><div class="investment-value">${money(item.value)}</div><div class="investment-meta">${esc(bankId === "sem-banco" ? "Escolha um banco cadastrado" : label)}</div>${item.returnRate != null && item.returnRate !== "" ? `<div class="investment-meta">Taxa informada: ${Number(item.returnRate).toLocaleString("pt-BR", { maximumFractionDigits: 2 })}% ao ano</div>` : "<div class='investment-meta'>Rendimento não informado</div>"}${item.note ? `<p class="soft-note">${esc(item.note)}</p>` : ""}</article>`).join("");
-      return `<section class="investment-bank-group"><div class="investment-bank-heading"><div><span class="investment-kind">INSTITUIÇÃO</span><h3>${esc(label)}</h3></div><strong>${money(total)}</strong></div><div class="investment-grid">${rows}</div></section>`;
-    }).join("");
-    const liquid = balanceTotal();
-    const nonCash = sumMoney(assets.filter((item) => !item.linkedBalanceId), investmentValue);
-    return `<section class="page-intro"><div><h2>Investimentos e reservas</h2><p>Acompanhe o valor que você informar, metas por tipo e evolução mensal do patrimônio.</p></div><div class="page-intro-actions"><button class="button button-primary" data-action="add-investment">${icon("plus")} Adicionar ativo</button></div></section>
-      <div class="grid metric-grid"><article class="metric-card"><div class="metric-top"><span class="metric-label">Total acompanhado</span><span class="metric-icon">${icon("trend")}</span></div><div class="metric-value">${money(investmentTotal())}</div><div class="metric-foot"><span>${assets.length} ativo(s) ou reserva(s)</span></div></article><article class="metric-card"><div class="metric-top"><span class="metric-label">Dinheiro em contas e carteira</span><span class="metric-icon blue">${icon("wallet")}</span></div><div class="metric-value">${money(liquid)}</div><div class="metric-foot"><span>Conforme os saldos registrados</span></div></article><article class="metric-card"><div class="metric-top"><span class="metric-label">Ativos fora dos saldos</span><span class="metric-icon warm">${icon("coins")}</span></div><div class="metric-value">${money(nonCash)}</div><div class="metric-foot"><span>Não inclui a reserva já vinculada</span></div></article><article class="metric-card"><div class="metric-top"><span class="metric-label">Reserva de emergência</span><span class="metric-icon pink">${icon("spark")}</span></div><div class="metric-value">${money(data.balances.find((item) => item.id === "cofrinho")?.amount || 0)}</div><div class="metric-foot"><span>Valor atual do cofrinho</span></div></article></div>
-      ${renderInvestmentGrowthLineChart()}
-      ${renderInvestmentTypeGoalsSection(values)}
-      ${investmentChartMarkup(values)}
-      <section class="card section-gap"><div class="card-header"><div><h3 class="card-title">Carteira por instituição</h3><p class="card-subtitle">Selecione um banco cadastrado em cada ativo. O mesmo banco pode concentrar vários investimentos.</p></div></div>${values.length ? `<div class="investment-bank-list">${groups}</div>` : `<div class="empty-state"><span class="empty-art">${icon("trend")}</span><h3>Nenhum ativo cadastrado</h3><p>Adicione o ativo e escolha a instituição que já cadastrou. O valor é sempre informado por você.</p><button class="button button-primary" data-action="add-investment">${icon("plus")} Adicionar ativo</button></div>`}</section>
-      <details class="card ov-more-details section-gap">
-        <summary class="ov-more-summary">
-          <div>
-            <strong>Análises complementares e histórico</strong>
-            <span>Liquidez vs. investimentos · Histórico de movimentações · Notas</span>
-          </div>
-          <span class="ov-more-chevron" aria-hidden="true">${icon("chevron-down")}</span>
-        </summary>
-        <div class="ov-more-body">
-          ${renderInvestmentExtraCharts(liquid, nonCash)}
-          <section class="card table-card"><div class="table-heading"><h3>Histórico de investimentos</h3>${assets.length ? '<button class="button button-primary" data-action="investment-movement">Registrar movimentação</button>' : ""}</div>${historyRows ? `<div class="table-wrap movement-scroll" tabindex="0" aria-label="Histórico de investimentos"><table><thead><tr><th>Data</th><th>Ativo</th><th>Tipo</th><th>Descrição</th><th>Valor</th></tr></thead><tbody>${historyRows}</tbody></table></div>` : '<div class="empty-inline">Nenhuma movimentação registrada.</div>'}</section>
-          <div class="note-inline">${icon("info")}<span>Os valores dos ativos são informados por você. O app não estima rentabilidade e não soma investimentos vinculados a saldos novamente ao patrimônio.</span></div>
-        </div>
-      </details>`;
-  }
+  // renderInvestmentGrowthLineChart, renderInvestmentTypeGoalsSection, renderInvestments moved to ./panels/investmentsPanel.js (lazy-loaded)
 
   function activityTimeText(value) {
     const date = value ? new Date(value) : null;
@@ -5448,156 +4735,7 @@ export function mountFinancasApp(cloudBridge) {
     };
   }
 
-  function renderGoalProgressChart(goal, current) {
-    const input = {
-      currentCents: toCents(current),
-      targetCents: toCents(goal.target || 0),
-      monthlyContributionCents: toCents(goal.monthlyContribution || 0),
-      dueDate: goal.dueDate || "",
-      todayIso: localToday(),
-      history: Array.isArray(goal.history) ? goal.history : [],
-      maxProjectedMonths: 24
-    };
-    const series = cloudBridge.computeGoalProgressSeries
-      ? cloudBridge.computeGoalProgressSeries(input)
-      : fallbackGoalProgressSeries(input);
-    const pts = series.points;
-    if (!pts.length) return "";
-
-    const axisMaxCents = chartNiceMaxCents(Math.max(10000, series.maxCents));
-    const W = 480;
-    const H = 112;
-    const padX = 12;
-    const padY = 12;
-    const innerW = W - padX * 2;
-    const innerH = H - padY * 2;
-    const baseY = padY + innerH;
-    const xOf = (idx) => (pts.length > 1 ? padX + (innerW / (pts.length - 1)) * idx : padX + innerW / 2);
-    const yOf = (cents) => baseY - Math.min(1, Math.max(0, cents) / axisMaxCents) * innerH;
-
-    const actualCount = series.actualPoints.length;
-    const lastActualIdx = Math.max(0, actualCount - 1);
-    const targetY = series.targetCents > 0 ? yOf(series.targetCents) : null;
-
-    let actualLinePath = "";
-    let actualAreaPath = "";
-    if (actualCount >= 2) {
-      actualLinePath = series.actualPoints
-        .map((p, idx) => `${idx === 0 ? "M" : "L"} ${xOf(idx).toFixed(1)} ${yOf(p.amountCents).toFixed(1)}`)
-        .join(" ");
-      actualAreaPath = `${actualLinePath} L ${xOf(lastActualIdx).toFixed(1)} ${baseY.toFixed(1)} L ${xOf(0).toFixed(1)} ${baseY.toFixed(1)} Z`;
-    }
-
-    let projLinePath = "";
-    if (series.projectedPoints.length > 0) {
-      const startPt = series.actualPoints[lastActualIdx];
-      const segs = [`M ${xOf(lastActualIdx).toFixed(1)} ${yOf(startPt.amountCents).toFixed(1)}`];
-      series.projectedPoints.forEach((p, idx) => {
-        segs.push(`L ${xOf(actualCount + idx).toFixed(1)} ${yOf(p.amountCents).toFixed(1)}`);
-      });
-      projLinePath = segs.join(" ");
-    }
-
-    const readoutHtml = (p, idx) => {
-      const valText = money(fromCents(p.amountCents));
-      const pct = series.targetCents > 0 ? Math.min(999, Math.round((p.amountCents / series.targetCents) * 100)) : 0;
-      const dateLbl = p.isProjected ? shortMonthText(p.period, true) : dateText(p.date);
-      const status = p.isProjected
-        ? "Projeção sem rendimento"
-        : idx === lastActualIdx
-          ? "Saldo atual"
-          : "Registrado";
-      return `<strong>${esc(dateLbl)}</strong> · <b>${esc(valText)}</b> (${pct}%) · <span>${esc(status)}</span>`;
-    };
-
-    const hitWidth = pts.length > 1 ? Math.max(4, Math.min(22, 100 / pts.length)) : 100;
-    const hits = pts.map((p, idx) => {
-      const xPct = (xOf(idx) / W) * 100;
-      const yPct = (yOf(p.amountCents) / H) * 100;
-      const isCurrent = idx === lastActualIdx;
-      const isFirstOrLast = idx === 0 || idx === pts.length - 1;
-      const isMinor = p.isProjected && series.projectedPoints.length > 6 && !isFirstOrLast && ((idx - lastActualIdx) % 3 !== 0);
-      const aria = `${p.isProjected ? shortMonthText(p.period, true) : dateText(p.date)}: ${money(fromCents(p.amountCents))} (${p.isProjected ? "projeção" : "realizado"})`;
-      return `<button type="button" class="goal-hit ${isCurrent ? "is-selected" : ""}" style="left:${xPct.toFixed(2)}%;width:${hitWidth.toFixed(2)}%" data-goal-hit="${idx}" data-goal-readout-html="${esc(readoutHtml(p, idx))}" aria-label="${esc(aria)}">
-        <span class="goal-guide" aria-hidden="true"></span>
-        <i class="goal-dot ${p.isProjected ? "is-proj" : "is-actual"} ${isCurrent ? "is-current" : ""} ${isMinor ? "is-minor" : ""}" style="top:${yPct.toFixed(2)}%" aria-hidden="true"></i>
-      </button>`;
-    }).join("");
-
-    // Spaced MM/AA labels (max 3 labels so they never glue or clip on 390px mobile)
-    const labelIndices = [];
-    if (pts.length === 1) {
-      labelIndices.push(0);
-    } else if (pts.length === 2) {
-      labelIndices.push(0, 1);
-    } else {
-      labelIndices.push(0);
-      const lastActualRatio = lastActualIdx / (pts.length - 1);
-      const midIdx = lastActualRatio >= 0.24 && lastActualRatio <= 0.76
-        ? lastActualIdx
-        : Math.floor((pts.length - 1) / 2);
-      if (midIdx > 0 && midIdx < pts.length - 1) labelIndices.push(midIdx);
-      labelIndices.push(pts.length - 1);
-    }
-    const xLabels = labelIndices.map((idx) => {
-      const p = pts[idx];
-      const xPct = (xOf(idx) / W) * 100;
-      const edgeClass = pts.length === 1
-        ? ""
-        : idx === 0
-          ? "is-first"
-          : idx === pts.length - 1
-            ? "is-last"
-            : "";
-      const isCurrent = idx === lastActualIdx;
-      return `<span class="goal-x-label ${edgeClass} ${isCurrent ? "is-current" : ""}" style="left:${xPct.toFixed(2)}%">${esc(shortMonthText(p.period, true))}</span>`;
-    }).join("");
-
-    let trackNote = "";
-    if (series.targetCents > 0 && series.currentCents >= series.targetCents) {
-      trackNote = `<span class="goal-track-note is-ok">Meta atingida</span>`;
-    } else if (series.duePeriod && series.reachedTargetPeriod) {
-      const onTrack = series.reachedTargetPeriod <= series.duePeriod;
-      trackNote = `<span class="goal-track-note ${onTrack ? "is-ok" : "is-warn"}">${onTrack ? "No prazo" : "Após o prazo"} · ${esc(shortMonthText(series.reachedTargetPeriod, true))}</span>`;
-    }
-
-    const hintText = !series.hasHistory && !series.hasProjection
-      ? "Use “Guardei” ou defina um aporte mensal para ver a evolução."
-      : !series.hasHistory
-        ? "O histórico real se forma conforme seus próximos registros."
-        : "";
-
-    return `<div class="goal-chart">
-      <div class="goal-chart-head">
-        <div class="goal-chart-legend">
-          <span><i class="goal-leg-line is-actual"></i>Realizado</span>
-          ${series.hasProjection ? `<span><i class="goal-leg-line is-proj"></i>Projeção</span>` : ""}
-          ${series.targetCents > 0 ? `<span><i class="goal-leg-line is-target"></i>Meta</span>` : ""}
-        </div>
-        ${trackNote}
-      </div>
-      <div class="goal-chart-wrap" role="img" aria-label="Evolução temporal da meta ${esc(goal.name)}">
-        <div class="goal-chart-y"><span>${esc(formatAxisMoney(fromCents(axisMaxCents)))}</span><span>${esc(formatAxisMoney(fromCents(axisMaxCents / 2)))}</span><span>R$ 0</span></div>
-        <div class="goal-chart-main">
-          <div class="goal-chart-plot">
-            <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="goal-chart-svg" aria-hidden="true">
-              <line x1="0" y1="${padY}" x2="${W}" y2="${padY}" class="svg-gridline" />
-              <line x1="0" y1="${padY + innerH / 2}" x2="${W}" y2="${padY + innerH / 2}" class="svg-gridline" />
-              <line x1="0" y1="${baseY}" x2="${W}" y2="${baseY}" class="svg-gridline is-base" />
-              ${targetY != null ? `<line x1="0" y1="${targetY.toFixed(1)}" x2="${W}" y2="${targetY.toFixed(1)}" class="svg-line-goal-target" />` : ""}
-              ${actualAreaPath ? `<path d="${actualAreaPath}" class="svg-area-goal-actual" />` : ""}
-              ${projLinePath ? `<path d="${projLinePath}" class="svg-line-goal-proj" />` : ""}
-              ${actualLinePath ? `<path d="${actualLinePath}" class="svg-line-goal-actual" />` : ""}
-            </svg>
-            <div class="goal-chart-overlay">${hits}</div>
-          </div>
-          <div class="goal-x-axis" aria-hidden="true">${xLabels}</div>
-        </div>
-      </div>
-      <div class="goal-readout" data-goal-readout aria-live="polite">${readoutHtml(pts[lastActualIdx], lastActualIdx)}</div>
-      ${hintText ? `<p class="goal-chart-hint">${esc(hintText)}</p>` : ""}
-    </div>`;
-  }
+  // renderGoalProgressChart moved to ./panels/planningPanel.js (lazy-loaded)
 
   function buildAiBudgetPayload(period) {
     const candidatePeriods = [addMonths(period, -2), addMonths(period, -1), period];
@@ -5748,218 +4886,7 @@ export function mountFinancasApp(cloudBridge) {
     );
   }
 
-  function renderAiBudgetPanel(period) {
-    const state = view.aiBudgetByPeriod[period] || { status: "idle", data: null, error: "" };
-    const isLoading = state.status === "loading";
-    const result = state.data;
-    const actionLabels = {
-      create: ["Criar limite", "is-create"],
-      reduce: ["Reduzir", "is-reduce"],
-      increase: ["Ajustar", "is-increase"],
-      maintain: ["Manter", "is-maintain"]
-    };
-
-    const pendingApplyCount = (result?.recomendacoes || []).filter((rec) => {
-      if (rec.action === "maintain" && rec.currentLimit > 0) return false;
-      const existing = data.monthlyBudgets.find((item) => item.period === period && item.categoryId === rec.categoryId);
-      return !existing || toCents(existing.limit) !== toCents(rec.suggestedLimit);
-    }).length;
-
-    const headerActions = isLoading
-      ? `<button type="button" class="button button-primary ai-budget-btn" disabled aria-busy="true">${icon("spark")} Analisando…</button>`
-      : result
-        ? `<div class="ai-budget-header-actions">${pendingApplyCount > 0 ? `<button type="button" class="button button-light ai-budget-btn" data-action="apply-all-ai-budgets">${icon("check")} Aplicar todos (${pendingApplyCount})</button>` : ""}<button type="button" class="button button-primary ai-budget-btn" data-action="generate-ai-budget">${icon("spark")} Atualizar análise</button></div>`
-        : `<button type="button" class="button button-primary ai-budget-btn" data-action="generate-ai-budget">${icon("spark")} Gerar recomendações</button>`;
-
-    let bodyHtml = "";
-    if (isLoading) {
-      bodyHtml = `<div class="ai-budget-loading" role="status" aria-live="polite"><span class="ai-budget-pulse" aria-hidden="true"></span><div><strong>Analisando seus gastos de ${esc(monthText(period, true))}…</strong><small>Considerando categorias recentes, renda registrada, parcelas e metas.</small></div></div>`;
-    } else if (state.status === "error") {
-      bodyHtml = `<div class="ai-budget-error" role="alert"><div><strong>Não foi possível gerar a análise</strong><p>${esc(state.error)}</p></div><button type="button" class="button button-light" data-action="generate-ai-budget">Tentar novamente</button></div>`;
-    } else if (result) {
-      const recsHtml = (result.recomendacoes || []).map((rec) => {
-        const [label, tone] = actionLabels[rec.action] || actionLabels.create;
-        const existing = data.monthlyBudgets.find((item) => item.period === period && item.categoryId === rec.categoryId);
-        const alreadyApplied = Boolean(existing && toCents(existing.limit) === toCents(rec.suggestedLimit));
-        const limitLine = rec.currentLimit > 0
-          ? `<span>Atual <b>${money(rec.currentLimit)}</b></span><span class="ai-budget-arrow" aria-hidden="true">→</span><span class="ai-budget-suggested">Sugerido <b>${money(rec.suggestedLimit)}</b></span>`
-          : `<span class="ai-budget-suggested">Sugerido <b>${money(rec.suggestedLimit)}</b></span>`;
-        return `<article class="ai-budget-item ${tone}">
-          <div class="ai-budget-item-top">
-            <div>
-              <strong>${esc(rec.categoryName)}</strong>
-              <span class="ai-budget-action-tag ${tone}">${esc(label)}</span>
-            </div>
-            <button type="button" class="button ${alreadyApplied ? "button-quiet is-applied" : "button-light"} ai-budget-apply" data-action="apply-ai-budget" data-category-id="${esc(rec.categoryId)}" data-limit="${Number(rec.suggestedLimit).toFixed(2)}" ${alreadyApplied ? "disabled" : ""}>${alreadyApplied ? `${icon("check")} Aplicado` : "Aplicar"}</button>
-          </div>
-          <div class="ai-budget-metrics">
-            <span>Gasto no mês <b>${money(rec.currentSpent)}</b></span>
-            <span>Média <b>${money(rec.avgSpent)}</b></span>
-            <span class="ai-budget-limit-shift">${limitLine}</span>
-          </div>
-          <p class="ai-budget-reason">${esc(rec.reason)}</p>
-        </article>`;
-      }).join("");
-
-      const tipsHtml = (result.dicasGerais || []).length
-        ? `<div class="ai-budget-tips"><h4>Dicas práticas</h4><ul>${result.dicasGerais.map((tip) => `<li>${esc(tip)}</li>`).join("")}</ul></div>`
-        : "";
-
-      bodyHtml = `<div class="ai-budget-summary">
-        <p>${esc(result.resumo)}</p>
-        ${result.taxaPoupancaAlvoPct > 0 ? `<div class="ai-budget-savings"><span>Meta de poupança</span><strong>${esc(String(result.taxaPoupancaAlvoPct))}%</strong></div>` : ""}
-      </div>
-      ${recsHtml ? `<div class="ai-budget-grid">${recsHtml}</div>` : `<div class="empty-inline">Nenhuma alteração necessária nas categorias analisadas.</div>`}
-      ${tipsHtml}
-      <p class="ai-budget-footnote">Análise baseada apenas nos totais por categoria, renda, parcelas e metas (sem enviar descrições ou nomes de terceiros).</p>`;
-    }
-
-    return `<section class="card ai-budget-card ${result ? "has-results" : ""}" aria-labelledby="ai-budget-title">
-      <div class="card-header ai-budget-header">
-        <div class="ai-budget-title-wrap">
-          <span class="ai-budget-icon" aria-hidden="true">${icon("spark")}</span>
-          <div>
-            <h3 class="card-title" id="ai-budget-title">Recomendações de orçamento com IA</h3>
-            <p class="card-subtitle">Sugestões personalizadas para ${esc(monthText(period, true))} com base no seu histórico recente, renda e metas.</p>
-          </div>
-        </div>
-        ${headerActions}
-      </div>
-      ${bodyHtml}
-    </section>`;
-  }
-
-  function renderMonthlySavingsGoalCard(period) {
-    const goal = monthlySavingsGoal();
-    if (!goal) {
-      return `<section class="card monthly-savings-card section-gap">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">Meta de economia mensal</h3>
-            <p class="card-subtitle">Defina quanto deseja guardar por mês e acompanhe sua evolução automaticamente ou por aportes.</p>
-          </div>
-          <button type="button" class="button button-light" data-action="add-monthly-savings-goal">${icon("plus")} Definir meta mensal</button>
-        </div>
-        <div class="monthly-savings-empty">
-          <span class="monthly-savings-empty-icon" aria-hidden="true">${icon("savings")}</span>
-          <div>
-            <strong>Comece com um alvo mensal realista</strong>
-            <p>Você pode comparar automaticamente receitas menos despesas do mês ou registrar manualmente cada valor guardado.</p>
-          </div>
-        </div>
-      </section>`;
-    }
-
-    const computeProgress = cloudBridge.computeMonthlySavingsProgress;
-    const computeHistory = cloudBridge.computeMonthlySavingsHistory;
-    const computeTargetPct = cloudBridge.computeMonthlySavingsTargetLinePct;
-    const progress = computeProgress
-      ? computeProgress(goal, period, summaryFor(period))
-      : {
-          period,
-          mode: goal.savingsMode === "manual" ? "manual" : "auto",
-          targetCents: Math.max(0, toCents(goal.target || 0)),
-          savedCents: Math.max(0, toCents(goal.monthlyDeposits?.[period] || 0)),
-          rawSurplusCents: 0,
-          remainingCents: Math.max(0, toCents(goal.target || 0)),
-          surplusOverTargetCents: 0,
-          percent: 0,
-          barPercent: 0,
-          status: "progress"
-        };
-
-    const allPeriods = periodsAvailable();
-    const selIdx = allPeriods.indexOf(period);
-    const endIdx = selIdx >= 0 && allPeriods.length - selIdx <= 6
-      ? allPeriods.length
-      : selIdx >= 0
-        ? Math.min(allPeriods.length, selIdx + 1)
-        : allPeriods.length;
-    const historyPeriods = allPeriods.slice(Math.max(0, endIdx - 6), endIdx);
-    const history = computeHistory
-      ? computeHistory(goal, historyPeriods, (p) => summaryFor(p), 6)
-      : [];
-    const targetLinePct = computeTargetPct ? computeTargetPct(history, progress.targetCents) : 0;
-
-    const modeLabel = progress.mode === "manual" ? "Manual" : "Automática";
-    const statusBadge =
-      progress.status === "met"
-        ? `<span class="monthly-savings-badge is-met">Meta atingida</span>`
-        : progress.status === "deficit"
-          ? `<span class="monthly-savings-badge is-deficit">No negativo</span>`
-          : progress.status === "no_income"
-            ? `<span class="monthly-savings-badge is-muted">Sem receita</span>`
-            : `<span class="monthly-savings-badge is-progress">Em andamento</span>`;
-
-    const statusMessage =
-      progress.status === "met"
-        ? progress.surplusOverTargetCents > 0
-          ? `Você superou sua meta mensal em ${money(fromCents(progress.surplusOverTargetCents))}.`
-          : "Parabéns! Você atingiu exatamente a sua meta de economia neste mês."
-        : progress.status === "deficit"
-          ? `Suas despesas superaram as receitas em ${money(fromCents(Math.abs(progress.rawSurplusCents || 0)))} neste mês.`
-          : progress.status === "no_income"
-            ? "Registre suas receitas deste mês para acompanhar a sobra automaticamente."
-            : `Faltam ${money(fromCents(progress.remainingCents))} para atingir sua meta em ${monthText(period, true)}.`;
-
-    const historyMarkup = history.length > 0
-      ? `<div class="monthly-savings-history">
-          <div class="monthly-savings-history-head">
-            <span>Histórico recente</span>
-            <small>Alvo: ${money(fromCents(progress.targetCents))}/mês</small>
-          </div>
-          <div class="monthly-savings-bars" role="list" aria-label="Progresso da meta de economia nos últimos meses">
-            ${targetLinePct > 0 ? `<div class="monthly-savings-target-line" style="bottom:calc(24px + (100% - 24px) * ${(Math.min(100, targetLinePct) / 100).toFixed(4)})" aria-hidden="true"></div>` : ""}
-            ${history.map((point) => {
-              const isSelected = point.period === period;
-              const barClass = point.status === "met" ? "is-met" : point.status === "deficit" ? "is-deficit" : "";
-              const shortLabel = shortMonthText(point.period, true);
-              return `<button type="button" role="listitem" class="monthly-savings-bar-col ${isSelected ? "is-selected" : ""}" data-savings-period="${esc(point.period)}" title="${esc(monthText(point.period, true))}: ${esc(money(fromCents(point.savedCents)))} (${point.percent}%)">
-                <span class="monthly-savings-bar-track">
-                  <span class="monthly-savings-bar-fill ${barClass}" style="height:${Math.max(point.savedCents > 0 ? 4 : 0, point.barPercent).toFixed(2)}%"></span>
-                </span>
-                <small>${esc(shortLabel)}</small>
-              </button>`;
-            }).join("")}
-          </div>
-        </div>`
-      : "";
-
-    const fillClass =
-      progress.status === "met" ? "is-met" : progress.status === "deficit" ? "is-deficit" : "";
-
-    return `<section class="card monthly-savings-card section-gap">
-      <div class="card-header">
-        <div class="monthly-savings-heading">
-          <div class="monthly-savings-title-line">
-            <h3 class="card-title">${esc(goal.name || "Meta de economia mensal")}</h3>
-            <span class="goal-tag">${modeLabel}</span>
-            ${statusBadge}
-          </div>
-          <p class="card-subtitle">${esc(monthText(period, true))} · ${progress.mode === "manual" ? "Aportes registrados manualmente neste mês" : "Calculado automaticamente por receitas menos despesas"}</p>
-        </div>
-        <div class="monthly-savings-actions">
-          ${progress.mode === "manual" ? `<button type="button" class="button button-primary monthly-savings-deposit-btn" data-action="contribute-goal" data-id="${esc(goal.id)}">${icon("plus")} Guardei neste mês</button>` : ""}
-          <button type="button" class="small-action" data-action="edit-goal" data-id="${esc(goal.id)}" aria-label="Editar meta de economia mensal">${icon("edit")}</button>
-          <button type="button" class="small-action danger" data-action="delete-goal" data-id="${esc(goal.id)}" aria-label="Excluir meta de economia mensal">${icon("trash")}</button>
-        </div>
-      </div>
-      <div class="monthly-savings-body">
-        <div class="monthly-savings-main">
-          <div class="monthly-savings-kpi">
-            <strong>${money(fromCents(progress.savedCents))}</strong>
-            <span>de ${money(fromCents(progress.targetCents))}</span>
-            <b class="monthly-savings-pct ${fillClass}">${progress.percent}%</b>
-          </div>
-          <div class="progress-track monthly-savings-track" role="progressbar" aria-valuenow="${Math.min(100, Math.max(0, progress.percent))}" aria-valuemin="0" aria-valuemax="100" aria-label="Progresso da meta de economia mensal">
-            <div class="progress-fill monthly-savings-fill ${fillClass}" style="width:${progress.barPercent.toFixed(2)}%"></div>
-          </div>
-          <p class="monthly-savings-status">${esc(statusMessage)}</p>
-        </div>
-        ${historyMarkup}
-      </div>
-    </section>`;
-  }
+  // renderAiBudgetPanel and renderMonthlySavingsGoalCard moved to ./panels/planningPanel.js (lazy-loaded)
 
   function budgetAlertsFor(period) {
     const budgets = data.monthlyBudgets.filter((item) => item.period === period);
@@ -6081,98 +5008,161 @@ export function mountFinancasApp(cloudBridge) {
     </section>`;
   }
 
+  const lazyPanelModules = { investments: null, planning: null, commitments: null };
+  const lazyPanelPromises = { investments: null, planning: null, commitments: null };
+
+  function loadLazyPanel(name) {
+    if (lazyPanelModules[name]) return Promise.resolve(lazyPanelModules[name]);
+    if (lazyPanelPromises[name]) return lazyPanelPromises[name];
+    const loader = name === "investments"
+      ? import("./panels/investmentsPanel.js")
+      : name === "planning"
+        ? import("./panels/planningPanel.js")
+        : import("./panels/commitmentsPanel.js");
+    lazyPanelPromises[name] = loader.then((mod) => {
+      lazyPanelModules[name] = mod;
+      if (!disposed && view.page === name) render();
+      return mod;
+    }).catch((err) => {
+      lazyPanelPromises[name] = null;
+      console.error(`Falha ao carregar painel ${name}:`, err);
+      return null;
+    });
+    return lazyPanelPromises[name];
+  }
+
+  function renderPanelLoadingMarkup(label) {
+    return `<div class="card empty-inline" role="status" aria-live="polite" style="padding:36px 20px;text-align:center;">Carregando ${esc(label)}…</div>`;
+  }
+
+  function renderInvestments() {
+    const mod = lazyPanelModules.investments;
+    if (!mod) {
+      loadLazyPanel("investments");
+      return renderPanelLoadingMarkup("Investimentos");
+    }
+    return mod.renderInvestmentsPanel({
+      data,
+      investmentTypeGoals,
+      esc,
+      icon,
+      money,
+      dateText,
+      monthText,
+      shortMonthText,
+      formatAxisMoney,
+      toCents,
+      fromCents,
+      validISODate,
+      localToday,
+      sumMoney,
+      bankKey,
+      bankName,
+      balanceTotal,
+      investmentValue,
+      investmentTotal,
+      investmentChartMarkup,
+      stackedRatioBarMarkup,
+      chartNiceMaxCents,
+      chartLineGeom
+    });
+  }
+
   function renderPlanning() {
-    const period = view.planMonth;
-    const budgets = data.monthlyBudgets.filter((item) => item.period === period);
-    const budgetTotal = budgetTotalFor(period);
-    const spent = budgetSpend(period, budgets);
-    const remaining = fromCents(toCents(budgetTotal) - toCents(spent));
-    const budgetAlerts = budgetAlertsFor(period);
-    const totalToneClass = budgetAlerts.overallLevel === "exceeded" ? "is-exceeded" : budgetAlerts.overallLevel === "warning" ? "is-warning" : "";
-    const budgetRows = budgets.map((item) => {
-      const category = categoryById(item.categoryId);
-      const used = categorySpendFor(period, item.categoryId);
-      const evaluated = budgetAlerts.categories.find((entry) => entry.budgetId === item.id);
-      const level = evaluated?.level || "ok";
-      const pctDisplay = evaluated?.percent ?? (Number(item.limit) ? Math.round((used / item.limit) * 100) : 0);
-      const barPct = evaluated?.barPercent ?? (Number(item.limit) ? Math.min(100, Math.max(0, (used / item.limit) * 100)) : 0);
-      const fillClass = level === "exceeded" ? "is-exceeded" : level === "warning" ? "is-warning" : "";
-      const badgeMarkup = level === "exceeded"
-        ? `<span class="budget-row-badge is-exceeded">${evaluated?.reachedExact ? "Atingido · 100%" : `Ultrapassado · ${pctDisplay}%`}</span>`
-        : level === "warning"
-          ? `<span class="budget-row-badge">Perto · ${pctDisplay}%</span>`
-          : "";
-      const detailText = level === "exceeded" && !evaluated?.reachedExact
-        ? `${money(used)} de ${money(item.limit)} · acima em ${money(fromCents(evaluated.overCents))}`
-        : `${money(used)} de ${money(item.limit)}`;
-      return `<div class="budget-row"><div class="budget-row-info"><div class="budget-row-title-line"><strong>${esc(category.name)}</strong>${badgeMarkup}</div><small class="${level === "exceeded" ? "is-exceeded" : ""}">${detailText}</small></div><div class="progress-track"><div class="progress-fill ${fillClass}" style="width:${barPct.toFixed(2)}%"></div></div><div class="table-actions"><button class="small-action" data-action="edit-budget" data-id="${esc(item.id)}" aria-label="Editar limite de ${esc(category.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-budget" data-id="${esc(item.id)}" aria-label="Remover limite de ${esc(category.name)}">${icon("trash")}</button></div></div>`;
-    }).join("");
-    const cumulativeGoals = data.goals.filter((goal) => goal.kind !== "monthly_savings");
-    const goals = cumulativeGoals.map((goal) => {
-      const current = goal.kind === "emergency" ? emergencyCurrent() : Number(goal.current || 0);
-      const progress = Number(goal.target) > 0 ? Math.min(100, Math.max(0, current / Number(goal.target) * 100)) : 0;
-      const remainingToGoal = Math.max(0, Number(goal.target || 0) - current);
-      const monthsToGoal = Number(goal.monthlyContribution || 0) > 0 ? Math.ceil(remainingToGoal / Number(goal.monthlyContribution)) : null;
-      const estimatedMonth = monthsToGoal != null ? monthText(addMonths(periodOf(localToday()), monthsToGoal), true) : "Sem aporte mensal";
-      return `<article class="goal-card"><div class="goal-card-top"><span class="goal-mark">✦</span><div class="table-actions"><button class="small-action" data-action="edit-goal" data-id="${esc(goal.id)}" aria-label="Editar meta ${esc(goal.name)}">${icon("edit")}</button><button class="small-action danger" data-action="delete-goal" data-id="${esc(goal.id)}" aria-label="Excluir meta ${esc(goal.name)}">${icon("trash")}</button></div></div><h3>${esc(goal.name)}${goal.kind === "emergency" ? '<span class="goal-tag">Reserva</span>' : ""}</h3><div class="goal-amounts"><strong>${money(current)}</strong><span>de ${money(goal.target)}</span></div><div class="progress-track goal-progress"><div class="progress-fill" style="width:${progress}%"></div><i style="left:50%"></i></div><div class="goal-foot"><span>${progress.toFixed(0)}% concluída · ${esc(estimatedMonth)}</span><span>${goal.dueDate ? `Prazo desejado: ${esc(dateText(goal.dueDate))}` : ""}</span></div>${goal.monthlyContribution ? `<p class="goal-contribution">Aporte desejado: ${money(goal.monthlyContribution)}/mês · estimativa sem rendimento</p>` : `<p class="goal-contribution">Defina um aporte mensal para estimar o prazo.</p>`}${renderGoalProgressChart(goal, current)}<button class="button button-light goal-save-button" data-action="contribute-goal" data-id="${esc(goal.id)}">${icon("plus")} Guardei</button></article>`;
-    }).join("");
-    const currentPeriod = periodOf(localToday());
-    const available = periodsAvailable();
-    const firstInstallment = available.find(month => installmentMonthlyTotal(month) > 0);
-    const firstPeriod = [period, currentPeriod, firstInstallment].filter(Boolean).sort()[0];
-    const forecastPeriods = periodRange(firstPeriod, [currentPeriod, period, available.at(-1)].sort().at(-1));
-    const forecastRows = forecastPeriods.map((month) => forecastFor(month)).map((item) => {
-      const budget = item.budget;
-      const statusLabel = item.status === "sem dados" ? "Sem dados" : item.status === "projeção" ? "Previsão" : item.status === "parcial" ? "Parcial" : "Registrado";
-      return `<tr><td><strong>${esc(monthText(item.period, true))}</strong></td><td class="amount-cell">${item.income == null ? "—" : money(item.income)}</td><td class="amount-cell">${item.hasData ? money(item.expenses) : "—"}</td><td class="amount-cell">${item.installments ? money(item.installments) : "—"}</td><td class="amount-cell">${budget ? money(budget) : "—"}</td><td>${item.income == null ? statusPill(statusLabel, "neutral") : money(item.income - item.expenses)}</td></tr>`;
-    }).join("");
-    const { budgetCompareCard, divergingCard, hasResults } = planningChartCards(period, budgets, forecastPeriods);
-    const pairDivergingLeft = !budgetCompareCard && hasResults && cumulativeGoals.length > 0;
-    const leftExtras = budgetCompareCard || (pairDivergingLeft ? divergingCard : "");
-    const belowPlanningCard = divergingCard && !pairDivergingLeft
-      ? `<div class="planning-below section-gap">${divergingCard}</div>`
-      : "";
-    const standaloneCeiling = monthlyCeilingFor(period);
-    const categoryBudgetSum = budgetCategorySumFor(period);
-    const ceilingBadge = standaloneCeiling != null
-      ? `<span class="ceiling-source-tag is-custom">Teto total independente</span>`
-      : categoryBudgetSum > 0
-        ? `<span class="ceiling-source-tag">Soma das categorias</span>`
-        : "";
-    const ceilingActions = `<div class="ceiling-editor-row">${ceilingBadge}<button type="button" class="card-link" data-action="open-monthly-ceiling" data-id="${esc(period)}">${standaloneCeiling != null ? "Editar teto total" : "Definir teto total"}</button>${standaloneCeiling != null ? `<button type="button" class="card-link is-muted" data-action="clear-monthly-ceiling" data-id="${esc(period)}">Usar soma</button>` : ""}</div>`;
-    const budgetTotalBlock = budgetTotal
-      ? `<div class="budget-total-wrap"><div class="budget-total"><strong>${money(budgetTotal)}</strong><span>usado ${money(spent)} · ${remaining >= 0 ? `restam ${money(remaining)}` : `acima em ${money(Math.abs(remaining))}`}</span><b class="budget-total-head-pct ${totalToneClass}">${budgetAlerts.totalPercent}%</b></div><div class="progress-track budget-total-bar"><div class="progress-fill ${totalToneClass}" style="width:${budgetAlerts.totalBarPercent.toFixed(2)}%"></div></div>${ceilingActions}</div>`
-      : `<div class="budget-total"><strong>—</strong><span>Defina um limite para acompanhar o mês.</span></div>${ceilingActions}`;
-    return `<section class="page-intro"><div><h2>Metas, limites e previsões</h2><p>Planeje com os valores registrados e identifique meses sem informação suficiente.</p></div><div class="page-intro-actions">${monthNavigationMarkup(period, "plan", "Mês de planejamento", available)}<button class="button button-primary" data-action="add-goal">${icon("plus")} Nova meta</button></div></section>
-      ${renderMonthlySavingsGoalCard(period)}
-      ${renderAiBudgetPanel(period)}
-      ${renderBudgetAlertBanner(period, { compact: false })}
-      <div class="grid planning-top section-gap"><div class="planning-col"><section class="card budget-panel"><div class="card-header"><div><h3 class="card-title">Limite de ${esc(monthText(period, true))}</h3><p class="card-subtitle">Alerta configurado em ${budgetAlertSettings.warningThresholdPct}% · uso pelos lançamentos classificados.</p></div><button class="card-link" data-action="add-budget">Adicionar categoria ${icon("plus")}</button></div>${budgetTotalBlock}${budgetRows || `<div class="empty-inline">Nenhum limite configurado para este mês.</div>`}</section>${leftExtras}</div><section class="card"><div class="card-header"><div><h3 class="card-title">Metas e objetivos</h3><p class="card-subtitle">Acompanhe o progresso informado por você.</p></div><button class="card-link" data-action="add-goal">Nova meta ${icon("plus")}</button></div>${goals ? `<div class="goal-grid">${goals}</div>` : `<div class="empty-state compact-empty"><span class="empty-art">${icon("spark")}</span><h3>Escolha uma meta para acompanhar</h3><p>Registre o valor alvo, o que já guardou e, se quiser, uma data desejada.</p><button class="button button-light" data-action="add-goal">Criar meta</button></div>`}</section></div>
-      ${belowPlanningCard}
-      ${collapsibleTableCard({
-        key: "forecast",
-        title: "Previsão mês a mês",
-        subtitle: "Consulte os totais mensais registrados e as parcelas informadas para os próximos meses.",
-        compactSubtitle: `${forecastPeriods.length} meses listados`,
-        metricLabel: "Mês ref.",
-        metricValue: shortMonthText(period, true),
-        bodyHtml: `<div class="table-wrap"><table class="forecast-table"><thead><tr><th>Mês</th><th>Receitas informadas</th><th>Despesas previstas</th><th>Parcelas conhecidas</th><th>Limite definido</th><th>Resultado estimado</th></tr></thead><tbody>${forecastRows}</tbody></table></div>`,
-        noteHtml: `<div class="note-inline">${icon("info")}<span>Traços indicam dados não informados. Parcelas conhecidas incluem as de terceiros. Sem resumo importado, a previsão acrescenta apenas suas parcelas ainda não lançadas.</span></div>`
-      })}
-      <details class="card ov-more-details section-gap purchase-card-details">
-        <summary class="ov-more-summary">
-          <div>
-            <strong>Simulador: antes de comprar</strong>
-            <span>Veja o impacto de uma compra à vista ou parcelada nos limites mensais</span>
-          </div>
-          <span class="ov-more-chevron" aria-hidden="true">${icon("chevron-down")}</span>
-        </summary>
-        <div class="ov-more-body purchase-card">
-          <div class="purchase-fields"><label class="field"><span>Valor total</span><input id="purchase-amount" type="text" inputmode="decimal" data-numeric="decimal" value="${esc(view.purchaseAmount)}" placeholder="0,00"></label><label class="field"><span>Parcelas</span><select id="purchase-installments">${[1, 2, 3, 6, 10, 12, 18, 24].map((number) => `<option value="${number}" ${Number(view.purchaseInstallments) === number ? "selected" : ""}>${number === 1 ? "À vista" : `${number}x`}</option>`).join("")}</select></label></div>
-          <div id="purchase-result">${purchaseSimulationMarkup(period, spent, budgetTotal)}</div>
-          <p class="soft-note">Conta simples, sem juros e baseada apenas nos limites por categoria configurados. O app não registra a compra nem confirma aprovação de crédito.</p>
-        </div>
-      </details>`;
+    const mod = lazyPanelModules.planning;
+    if (!mod) {
+      loadLazyPanel("planning");
+      return renderPanelLoadingMarkup("Planejamento");
+    }
+    return mod.renderPlanningPanel({
+      data,
+      view,
+      budgetAlertSettings,
+      esc,
+      icon,
+      money,
+      dateText,
+      monthText,
+      shortMonthText,
+      formatAxisMoney,
+      toCents,
+      fromCents,
+      localToday,
+      addMonths,
+      periodOf,
+      periodsAvailable,
+      periodRange,
+      summaryFor,
+      categoryById,
+      categorySpendFor,
+      budgetTotalFor,
+      budgetSpend,
+      budgetAlertsFor,
+      renderBudgetAlertBanner,
+      monthlySavingsGoal,
+      emergencyCurrent,
+      installmentMonthlyTotal,
+      forecastFor,
+      planningChartCards,
+      monthlyCeilingFor,
+      budgetCategorySumFor,
+      monthNavigationMarkup,
+      collapsibleTableCard,
+      statusPill,
+      purchaseSimulationMarkup,
+      fallbackGoalProgressSeries,
+      computeGoalProgressSeries: cloudBridge.computeGoalProgressSeries,
+      chartNiceMaxCents
+    });
+  }
+
+  function renderCommitments() {
+    const mod = lazyPanelModules.commitments;
+    if (!mod) {
+      loadLazyPanel("commitments");
+      return renderPanelLoadingMarkup("Compromissos");
+    }
+    return mod.renderCommitmentsPanel({
+      data,
+      view,
+      esc,
+      icon,
+      money,
+      dateText,
+      monthText,
+      shortMonthText,
+      toCents,
+      fromCents,
+      fromISO,
+      localToday,
+      addMonths,
+      periodOf,
+      periodsAvailable,
+      dueStatus,
+      effectivePayment,
+      statusPill,
+      commitmentsFor,
+      invoiceStatusLabel,
+      historicalInvoiceKey,
+      invoiceHistoryPeriods,
+      monthNavigationMarkup,
+      collapsibleTableCard,
+      stackedRatioBarMarkup,
+      bankKey,
+      bankName,
+      formatPct,
+      receiveTotals,
+      installmentMonthlyTotal,
+      installmentTotal,
+      installmentPersonalTotal,
+      chartShares,
+      paymentsFor,
+      paymentTotals,
+      renderDueAlertBanner,
+      renderRecurringExpenses,
+      calendarPeriodsAvailable,
+      moneyCompact
+    });
   }
 
   function render() {
@@ -8235,8 +7225,9 @@ export function mountFinancasApp(cloudBridge) {
     if (dueDate && !validISODate(dueDate)) {
       return showToast("Informe um prazo válido.", true);
     }
-    if (typeof cloudBridge.upsertInvestmentTypeGoal === "function") {
-      investmentTypeGoals = cloudBridge.upsertInvestmentTypeGoal(investmentTypeGoals, {
+    const upsertGoal = lazyPanelModules.investments?.upsertInvestmentTypeGoal || cloudBridge.upsertInvestmentTypeGoal;
+    if (typeof upsertGoal === "function") {
+      investmentTypeGoals = upsertGoal(investmentTypeGoals, {
         type,
         targetCents: targetParsed.cents,
         dueDate,
@@ -8689,8 +7680,9 @@ export function mountFinancasApp(cloudBridge) {
     if (!goal || !Number.isFinite(amount) || amount <= 0) return showToast("Informe um valor guardado maior que zero.", true);
     if (goal.kind === "monthly_savings") {
       const period = view.planMonth || periodOf(localToday());
-      if (typeof cloudBridge.addMonthlyDeposit === "function") {
-        goal.monthlyDeposits = cloudBridge.addMonthlyDeposit(goal.monthlyDeposits, period, toCents(amount));
+      const addDeposit = lazyPanelModules.planning?.addMonthlyDeposit || cloudBridge.addMonthlyDeposit;
+      if (typeof addDeposit === "function") {
+        goal.monthlyDeposits = addDeposit(goal.monthlyDeposits, period, toCents(amount));
       } else {
         const currentDeposits = goal.monthlyDeposits && typeof goal.monthlyDeposits === "object" ? { ...goal.monthlyDeposits } : {};
         currentDeposits[period] = fromCents(toCents(currentDeposits[period] || 0) + toCents(amount));
@@ -9329,11 +8321,12 @@ export function mountFinancasApp(cloudBridge) {
     if (action === "add-investment-type-goal") return openInvestmentTypeGoalModal(recordId || "");
     if (action === "edit-investment-type-goal") return openInvestmentTypeGoalModal(recordId || "");
     if (action === "delete-investment-type-goal") {
-      const norm = cloudBridge.normalizeInvestmentTypeKey || ((v) => String(v || "").trim().toLowerCase());
+      const norm = lazyPanelModules.investments?.normalizeInvestmentTypeKey || cloudBridge.normalizeInvestmentTypeKey || ((v) => String(v || "").trim().toLowerCase());
+      const removeGoal = lazyPanelModules.investments?.removeInvestmentTypeGoal || cloudBridge.removeInvestmentTypeGoal;
       const goal = investmentTypeGoals.find((g) => norm(g.type) === norm(recordId));
       if (!goal || !window.confirm(`Remover a meta de “${goal.type}”?`)) return;
-      investmentTypeGoals = typeof cloudBridge.removeInvestmentTypeGoal === "function"
-        ? cloudBridge.removeInvestmentTypeGoal(investmentTypeGoals, goal.type)
+      investmentTypeGoals = typeof removeGoal === "function"
+        ? removeGoal(investmentTypeGoals, goal.type)
         : investmentTypeGoals.filter((g) => norm(g.type) !== norm(goal.type));
       saveInvestmentTypeGoals();
       showToast(`Meta de ${goal.type} removida.`);
@@ -10342,6 +9335,13 @@ export function mountFinancasApp(cloudBridge) {
   }
   const sidebarBackdrop = $("#sidebar-backdrop");
   if (sidebarBackdrop) sidebarBackdrop.addEventListener("click", () => setSidebarOpen(false), { signal });
+  document.addEventListener("pointerenter", (event) => {
+    const target = event.target?.closest?.("[data-page]");
+    const p = target?.dataset?.page;
+    if (p === "investments" || p === "planning" || p === "commitments") {
+      loadLazyPanel(p);
+    }
+  }, { capture: true, signal });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") setSidebarOpen(false);
     if (event.key === "Enter" && (event.target?.id === "expense-date-from" || event.target?.id === "expense-date-to")) {

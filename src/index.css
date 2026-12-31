@@ -46,6 +46,7 @@ svg.svg-inline--fa { fill: currentColor; stroke: none; stroke-width: 0; vertical
 .brand { display: flex; align-items: center; gap: 11px; margin: 1px 7px 43px; color: inherit; text-decoration: none; }
 .brand-mark { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 13px; color: #184440; background: #cdf1df; }
 .brand-mark .app-icon { width: 1em; height: 1em; font-size: 1.4375rem; }
+.brand-mark .brand-mark-svg { width: 22px; height: 22px; display: block; flex: 0 0 auto; }
 .brand-copy { display: grid; gap: 2px; align-content: center; }
 .brand-copy strong { margin: 0; font-size: 1.0625rem; line-height: 1.08; letter-spacing: -.35px; }
 .brand-copy small { margin: 0; color: #a4c0ba; font-size: 0.6875rem; line-height: 1.15; letter-spacing: .2px; }
@@ -10691,7 +10692,10 @@ td {
     color: #15453f;
     background: #cdf1df;
   }
-  .mobile-top-brand .brand-mark .app-icon {
+  .mobile-top-brand .brand-mark .app-icon,
+  .mobile-top-brand .brand-mark .brand-mark-svg {
+    width: 17px;
+    height: 17px;
     font-size: 1.05rem;
   }
   .mobile-top-brand strong {
@@ -10703,6 +10707,10 @@ td {
   :root[data-theme="dark"] .mobile-top-brand .brand-mark {
     background: rgba(142, 224, 204, 0.2);
     color: #aef1de;
+  }
+  :root[data-theme="dark"] .mobile-top-brand .brand-mark .brand-mark-clasp {
+    fill: #1b3632;
+    fill-opacity: 0.95;
   }
 
   .mobile-top-account {

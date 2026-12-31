@@ -6,6 +6,7 @@ import {
   signInWithEmail,
   signInWithGoogle
 } from "../lib/firebase";
+import { BrandMarkIcon } from "./BrandMarkIcon";
 
 type AuthMode = "login" | "register" | "reset";
 
@@ -97,7 +98,7 @@ export function LoginScreen({ onContinueLocal }: LoginScreenProps) {
       <aside className="auth-brand-panel" aria-label="Apresentação do Finanças">
         <div className="auth-brand-header">
           <span className="brand-mark" aria-hidden="true">
-            <span className="material-symbols-outlined" aria-hidden="true">account_balance_wallet</span>
+            <BrandMarkIcon className="brand-mark-svg" />
           </span>
           <div className="brand-copy">
             <strong>Finanças</strong>
@@ -150,7 +151,7 @@ export function LoginScreen({ onContinueLocal }: LoginScreenProps) {
         <div className="auth-card">
           <div className="auth-mobile-brand">
             <span className="brand-mark" aria-hidden="true">
-              <span className="material-symbols-outlined" aria-hidden="true">account_balance_wallet</span>
+              <BrandMarkIcon className="brand-mark-svg" />
             </span>
             <div>
               <strong>Finanças</strong>
