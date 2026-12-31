@@ -129,6 +129,30 @@ import {
   niceChartMaxCents
 } from "../lib/charts";
 
+const SIDEBAR_PREF_KEY = "financas-sidebar-collapsed";
+const COMPACT_MEDIA_QUERY = "(max-width: 1199px)";
+
+function readSavedSidebarCollapsed(): boolean | null {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_PREF_KEY);
+    if (raw === "1") return true;
+    if (raw === "0") return false;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getInitialSidebarCollapsed(): boolean {
+  const saved = readSavedSidebarCollapsed();
+  if (saved !== null) return saved;
+  try {
+    return Boolean(window.matchMedia?.(COMPACT_MEDIA_QUERY).matches);
+  } catch {
+    return false;
+  }
+}
+
 interface Props {
   mode: "cloud" | "guest";
   user?: User | null;
@@ -266,9 +290,13 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
   const [resolving, setResolving] = useState<"" | "cloud" | "local">("");
   const [signingOut, setSigningOut] = useState(false);
   const [fabOpen, setFabOpen] = useState(false);
+  const [mobileAccountOpen, setMobileAccountOpen] = useState(false);
+  const [sidebarManualPref, setSidebarManualPref] = useState<boolean | null>(() => readSavedSidebarCollapsed());
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => getInitialSidebarCollapsed());
 
   const actionsRef = useRef<SyncActionsController | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const mobileAccountRef = useRef<HTMLDivElement | null>(null);
 
   const initials = isGuest
     ? "L"
@@ -474,8 +502,52 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
     };
   }, [popoverOpen]);
 
+  useEffect(() => {
+    if (!mobileAccountOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (mobileAccountRef.current && !mobileAccountRef.current.contains(event.target as Node)) {
+        setMobileAccountOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileAccountOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileAccountOpen]);
+
+  useEffect(() => {
+    if (sidebarManualPref !== null) return;
+    const mql = window.matchMedia?.(COMPACT_MEDIA_QUERY);
+    if (!mql) return;
+    const onChange = (event: MediaQueryListEvent) => {
+      setSidebarCollapsed(event.matches);
+    };
+    setSidebarCollapsed(mql.matches);
+    mql.addEventListener?.("change", onChange);
+    return () => mql.removeEventListener?.("change", onChange);
+  }, [sidebarManualPref]);
+
+  const handleToggleSidebar = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      setSidebarManualPref(next);
+      try {
+        window.localStorage.setItem(SIDEBAR_PREF_KEY, next ? "1" : "0");
+      } catch {
+        // Ignore storage quota/privacy errors
+      }
+      return next;
+    });
+  };
+
   const handleSignOut = async () => {
     setPopoverOpen(false);
+    setMobileAccountOpen(false);
     if (isGuest) {
       onRequestLogin?.();
       return;
@@ -525,45 +597,59 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
   return (
     <>
       <div className="app-shell">
-        <aside className="sidebar" id="sidebar">
-          <a className="brand" href="#" aria-label="Finanças, visão geral" data-page="overview">
-            <span className="brand-mark" aria-hidden="true">
-              <span className="material-symbols-outlined app-icon" aria-hidden="true">account_balance_wallet</span>
-            </span>
-            <span className="brand-copy">
-              <strong>Finanças</strong>
-              <small>controle pessoal</small>
-            </span>
-          </a>
+        <aside className={`sidebar${sidebarCollapsed ? " is-compact" : ""}`} id="sidebar">
+          <div className="sidebar-brand-row">
+            <a className="brand" href="#" aria-label="Finanças, visão geral" title="Finanças" data-page="overview">
+              <span className="brand-mark" aria-hidden="true">
+                <span className="material-symbols-outlined app-icon" aria-hidden="true">account_balance_wallet</span>
+              </span>
+              <span className="brand-copy">
+                <strong>Finanças</strong>
+                <small>controle pessoal</small>
+              </span>
+            </a>
+            <button
+              type="button"
+              className="sidebar-collapse-toggle"
+              onClick={handleToggleSidebar}
+              aria-expanded={!sidebarCollapsed}
+              aria-label={sidebarCollapsed ? "Expandir menu lateral" : "Compactar menu lateral"}
+              title={sidebarCollapsed ? "Expandir menu" : "Compactar menu"}
+            >
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">
+                {sidebarCollapsed ? "left_panel_open" : "left_panel_close"}
+              </span>
+            </button>
+          </div>
 
           <nav className="main-nav" aria-label="Navegação principal">
-            <button className="nav-item active" data-page="overview">
+            <button className="nav-item active" data-page="overview" title="Visão geral" aria-label="Visão geral">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">dashboard</span>
               <span>Visão geral</span>
             </button>
-            <button className="nav-item" data-page="expenses">
+            <button className="nav-item" data-page="expenses" title="Gastos e receitas" aria-label="Gastos e receitas">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">receipt_long</span>
               <span>Gastos e receitas</span>
             </button>
-            <button className="nav-item" data-page="investments">
+            <button className="nav-item" data-page="investments" title="Investimentos" aria-label="Investimentos">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">trending_up</span>
               <span>Investimentos</span>
             </button>
-            <button className="nav-item" data-page="planning">
+            <button className="nav-item" data-page="planning" title="Planejamento" aria-label="Planejamento">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">analytics</span>
               <span>Planejamento</span>
               <span className="nav-count hidden" id="nav-budget-alert-count"></span>
             </button>
-            <button className="nav-item" data-page="commitments">
+            <button className="nav-item" data-page="commitments" title="Compromissos" aria-label="Compromissos">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">calendar_month</span>
               <span>Compromissos</span>
               <span className="nav-count hidden" id="nav-payment-count"></span>
             </button>
-            <button className="nav-item" data-page="balances">
+            <button className="nav-item" data-page="balances" title="Contas e cartões" aria-label="Contas e cartões">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">credit_card</span>
               <span>Contas e cartões</span>
             </button>
-            <button className="nav-item" data-page="settings">
+            <button className="nav-item" data-page="settings" title="Configurações" aria-label="Configurações">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">settings</span>
               <span>Configurações</span>
             </button>
@@ -676,9 +762,181 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
 
         <div className="workspace">
           <header className="topbar">
-            <button className="icon-button menu-toggle" id="menu-toggle" aria-label="Abrir menu">
-              <span className="material-symbols-outlined app-icon" aria-hidden="true">menu</span>
-            </button>
+            <div className="mobile-top-left">
+              <button
+                type="button"
+                className={`icon-button mobile-top-add${fabOpen ? " is-open" : ""}`}
+                aria-label={fabOpen ? "Fechar atalhos" : "Adicionar gasto ou receita"}
+                aria-expanded={fabOpen}
+                aria-haspopup="menu"
+                onClick={() => {
+                  setMobileAccountOpen(false);
+                  setFabOpen((prev) => !prev);
+                }}
+              >
+                <span className="material-symbols-outlined app-icon" aria-hidden="true">
+                  {fabOpen ? "close" : "add"}
+                </span>
+              </button>
+              {fabOpen && (
+                <div className="mobile-quick-menu" role="menu" aria-label="Ações rápidas">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-quick-item"
+                    data-action="quick-expense-simple"
+                    onClick={() => setFabOpen(false)}
+                  >
+                    <span className="fab-menu-icon is-expense" aria-hidden="true">
+                      <span className="material-symbols-outlined">bolt</span>
+                    </span>
+                    <span>Gasto rápido</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-quick-item"
+                    data-action="quick-add-income"
+                    onClick={() => setFabOpen(false)}
+                  >
+                    <span className="fab-menu-icon is-income" aria-hidden="true">
+                      <span className="material-symbols-outlined">arrow_upward</span>
+                    </span>
+                    <span>Receita rápida</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-quick-item"
+                    data-action="add-transaction"
+                    onClick={() => setFabOpen(false)}
+                  >
+                    <span className="fab-menu-icon is-neutral" aria-hidden="true">
+                      <span className="material-symbols-outlined">edit_note</span>
+                    </span>
+                    <span>Lançamento completo</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-quick-item"
+                    data-page="commitments"
+                    data-tab="invoices"
+                    onClick={() => setFabOpen(false)}
+                  >
+                    <span className="fab-menu-icon is-neutral" aria-hidden="true">
+                      <span className="material-symbols-outlined">receipt_long</span>
+                    </span>
+                    <span>Conferir faturas</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <a className="mobile-top-brand" href="#" data-page="overview" aria-label="Finanças, visão geral">
+              <span className="brand-mark" aria-hidden="true">
+                <span className="material-symbols-outlined app-icon" aria-hidden="true">account_balance_wallet</span>
+              </span>
+              <strong>Finanças</strong>
+            </a>
+
+            <div className="mobile-top-right" ref={mobileAccountRef}>
+              <button
+                type="button"
+                className={`mobile-top-account is-${syncState}${mobileAccountOpen ? " is-open" : ""}`}
+                onClick={() => {
+                  setFabOpen(false);
+                  setMobileAccountOpen((prev) => !prev);
+                }}
+                aria-expanded={mobileAccountOpen}
+                aria-haspopup="dialog"
+                aria-label={`Conta e configurações: ${displayName}`}
+              >
+                <span className="sidebar-account-avatar" aria-hidden="true">
+                  {isGuest ? (
+                    <span className="material-symbols-outlined" aria-hidden="true">person</span>
+                  ) : user?.photoURL ? (
+                    <img src={user.photoURL} alt="" referrerPolicy="no-referrer" />
+                  ) : (
+                    initials
+                  )}
+                </span>
+              </button>
+              {mobileAccountOpen && (
+                <div className="profile-sync-popover mobile-account-popover" role="dialog" aria-label="Conta, sincronização e configurações">
+                  <div className="sync-popover-user">
+                    <strong>{displayName}</strong>
+                    <small>{isGuest ? "Dados locais · Este navegador" : effectiveEmail}</small>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="mobile-popover-settings-btn"
+                    data-page="settings"
+                    onClick={() => setMobileAccountOpen(false)}
+                  >
+                    <span className="material-symbols-outlined" aria-hidden="true">settings</span>
+                    <span>Configurações</span>
+                  </button>
+
+                  <div className={`sync-popover-status is-${syncState}`}>
+                    <span className={`material-symbols-outlined ${syncState === "syncing" ? "sync-spin" : ""}`} aria-hidden="true">
+                      {meta.icon}
+                    </span>
+                    <div>
+                      <strong>{meta.label}</strong>
+                      <p>{meta.detail}</p>
+                    </div>
+                  </div>
+
+                  {!isGuest && (
+                    <div className="sync-popover-time">
+                      <span>Última sincronização</span>
+                      <strong>{formatSyncTimestamp(lastSyncedAtMs)}</strong>
+                    </div>
+                  )}
+
+                  <div className="sync-popover-actions">
+                    {conflict && !isGuest ? (
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        onClick={() => {
+                          setMobileAccountOpen(false);
+                          setConflictModalOpen(true);
+                        }}
+                      >
+                        <span className="material-symbols-outlined" aria-hidden="true">warning</span>
+                        <span>Resolver conflito</span>
+                      </button>
+                    ) : !isGuest ? (
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        onClick={handleSyncNow}
+                        disabled={syncState === "syncing"}
+                      >
+                        <span className={`material-symbols-outlined ${syncState === "syncing" ? "sync-spin" : ""}`} aria-hidden="true">sync</span>
+                        <span>Sincronizar agora</span>
+                      </button>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      className="button button-light"
+                      onClick={handleSignOut}
+                      disabled={signingOut}
+                    >
+                      <span className="material-symbols-outlined" aria-hidden="true">
+                        {isGuest ? "login" : "logout"}
+                      </span>
+                      <span>{isGuest ? "Fazer login / Nuvem" : "Sair da conta"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="topbar-title">
               <p className="eyebrow" id="page-eyebrow">SEU RESUMO FINANCEIRO</p>
               <h1 id="page-title">Visão geral</h1>
@@ -715,6 +973,35 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
           <main id="main-content" className="workspace-content" tabIndex={-1}>
             <div className="empty-inline">Carregando seus dados financeiros…</div>
           </main>
+
+          <nav className="mobile-bottom-nav" aria-label="Navegação inferior">
+            <button type="button" className="mobile-nav-item active" data-page="overview" aria-label="Visão geral" title="Visão geral">
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">dashboard</span>
+              <span className="mobile-nav-label">Visão geral</span>
+            </button>
+            <button type="button" className="mobile-nav-item" data-page="expenses" aria-label="Gastos e receitas" title="Gastos e receitas">
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">receipt_long</span>
+              <span className="mobile-nav-label">Gastos e receitas</span>
+            </button>
+            <button type="button" className="mobile-nav-item" data-page="investments" aria-label="Investimentos" title="Investimentos">
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">trending_up</span>
+              <span className="mobile-nav-label">Investimentos</span>
+            </button>
+            <button type="button" className="mobile-nav-item" data-page="planning" aria-label="Planejamento" title="Planejamento">
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">analytics</span>
+              <span className="mobile-nav-label">Planejamento</span>
+              <span className="mobile-nav-badge hidden" data-mobile-badge="planning" aria-hidden="true"></span>
+            </button>
+            <button type="button" className="mobile-nav-item" data-page="commitments" aria-label="Compromissos" title="Compromissos">
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">calendar_month</span>
+              <span className="mobile-nav-label">Compromissos</span>
+              <span className="mobile-nav-badge hidden" data-mobile-badge="commitments" aria-hidden="true"></span>
+            </button>
+            <button type="button" className="mobile-nav-item" data-page="balances" aria-label="Contas e cartões" title="Contas e cartões">
+              <span className="material-symbols-outlined app-icon" aria-hidden="true">credit_card</span>
+              <span className="mobile-nav-label">Contas e cartões</span>
+            </button>
+          </nav>
 
           {fabOpen && (
             <button
