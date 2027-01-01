@@ -70,6 +70,12 @@ import type {
   InvestmentTypeGoal,
   InvestmentTypeGoalProgress
 } from "../lib/investmentAnalytics";
+import type {
+  IncomeBalanceMutationResult,
+  IncomeBankAccountLike,
+  IncomeManualBalanceLike,
+  IncomeTransactionShape
+} from "../lib/incomeBalance";
 import type { FinanceCategory } from "./data";
 
 export interface SyncActionsController {
@@ -390,6 +396,27 @@ export interface FinancasCloudBridge {
     todayIso: string;
     maxMonths?: number;
   }) => InvestmentGrowthSeries;
+  hasTrackedIncomeBalance?: (item: IncomeTransactionShape | null | undefined) => boolean;
+  shouldApplyIncomeBalanceOnSave?: (
+    oldRecord: IncomeTransactionShape | null | undefined,
+    nextRecord: IncomeTransactionShape
+  ) => boolean;
+  applyIncomeToBalances?: (
+    store: {
+      bankAccounts: IncomeBankAccountLike[];
+      balances: IncomeManualBalanceLike[];
+      primaryBankAccountId?: string;
+    },
+    item: IncomeTransactionShape,
+    bankName?: (bankId: string, fallback?: string) => string
+  ) => IncomeBalanceMutationResult;
+  revertIncomeFromBalances?: (
+    store: {
+      bankAccounts: IncomeBankAccountLike[];
+      balances: IncomeManualBalanceLike[];
+    },
+    item: IncomeTransactionShape | null | undefined
+  ) => { reverted: boolean; amountCents: number; label: string };
 }
 
 import { mountFinancasApp as rawMountFinancasApp } from "./engine.js";

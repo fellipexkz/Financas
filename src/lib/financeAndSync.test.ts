@@ -39,6 +39,12 @@ import {
   sanitizeNumericByKind
 } from "./inputValidation";
 import {
+  applyIncomeToBalances,
+  hasTrackedIncomeBalance,
+  revertIncomeFromBalances,
+  shouldApplyIncomeBalanceOnSave
+} from "./incomeBalance";
+import {
   allowedPaymentMethodsForType,
   cardFunctionLabel,
   cardSupportsCredit,
@@ -1368,3 +1374,100 @@ test("investmentAnalytics computes type goals with deadlines, monthly pace, and 
   assert.equal(single.points.length, 1);
   assert.equal(single.points[0].balanceCents, 250000);
 });
+
+test("incomeBalance auto-applies, reverts, and guards Pix and cash income updates", () => {
+  const bankNames: Record<string, string> = { "bank-itau": "Itaú", "bank-nubank": "Nubank" };
+  const bankName = (id: string, fallback?: string) => bankNames[id] || fallback || id;
+  const store = {
+    bankAccounts: [
+      { id: "acc-itau", bankId: "bank-itau", name: "Conta Corrente", amount: 1000.25 },
+      { id: "acc-nubank", bankId: "bank-nubank", name: "Principal", amount: 500 }
+    ],
+    balances: [] as Array<{ id: string; name: string; amount?: number }>,
+    primaryBankAccountId: "acc-nubank"
+  };
+
+  // 1) New received Pix income adds exact cents to Itaú
+  const pixIncome = {
+    type: "income",
+    status: "received",
+    paymentMethod: "pix",
+    amount: 250.75,
+    bankId: "bank-itau",
+    bankAccountId: "acc-itau"
+  };
+  assert.equal(shouldApplyIncomeBalanceOnSave(null, pixIncome), true);
+  const pixApplied = applyIncomeToBalances(store, pixIncome, bankName);
+  assert.equal(pixApplied.applied, true);
+  assert.equal(pixApplied.target?.label, "Itaú");
+  assert.equal(store.bankAccounts[0].amount, 1251);
+  assert.equal(hasTrackedIncomeBalance({ ...pixIncome, ...pixApplied.meta }), true);
+
+  // 2) Edit tracked Pix income: revert old from Itaú, apply new to Nubank
+  const oldTracked = { ...pixIncome, ...pixApplied.meta };
+  const reverted = revertIncomeFromBalances(store, oldTracked);
+  assert.equal(reverted.reverted, true);
+  assert.equal(store.bankAccounts[0].amount, 1000.25);
+
+  const editedPix = {
+    type: "income",
+    status: "received",
+    paymentMethod: "pix",
+    amount: 300.5,
+    bankId: "bank-nubank",
+    bankAccountId: "acc-nubank"
+  };
+  assert.equal(shouldApplyIncomeBalanceOnSave(oldTracked, editedPix), true);
+  const editedApplied = applyIncomeToBalances(store, editedPix, bankName);
+  assert.equal(editedApplied.applied, true);
+  assert.equal(store.bankAccounts[1].amount, 800.5);
+
+  // 3) New received cash income creates Carteira wallet balance if missing
+  const cashIncome = {
+    type: "income",
+    status: "received",
+    paymentMethod: "cash",
+    amount: 120.4
+  };
+  const cashApplied = applyIncomeToBalances(store, cashIncome, bankName);
+  assert.equal(cashApplied.applied, true);
+  assert.equal(cashApplied.target?.id, "wallet");
+  assert.equal(store.balances.length, 1);
+  assert.equal(store.balances[0].amount, 120.4);
+
+  // 4) Pending ("due") income does NOT alter balance until marked received
+  const dueIncome = {
+    type: "income",
+    status: "due",
+    paymentMethod: "pix",
+    amount: 400,
+    bankId: "bank-itau",
+    bankAccountId: "acc-itau"
+  };
+  assert.equal(shouldApplyIncomeBalanceOnSave(null, dueIncome), false);
+  const dueResult = applyIncomeToBalances(store, dueIncome, bankName);
+  assert.equal(dueResult.applied, false);
+  assert.equal(store.bankAccounts[0].amount, 1000.25);
+
+  // Transitioning pending -> received applies cleanly
+  const nowReceived = { ...dueIncome, status: "received" };
+  assert.equal(shouldApplyIncomeBalanceOnSave(dueIncome, nowReceived), true);
+
+  // 5) Editing an already-received legacy income without tracking metadata must NOT double-add
+  const legacyReceived = {
+    type: "income",
+    status: "received",
+    paymentMethod: "pix",
+    amount: 500,
+    bankId: "bank-itau",
+    bankAccountId: "acc-itau"
+  };
+  assert.equal(hasTrackedIncomeBalance(legacyReceived), false);
+  assert.equal(shouldApplyIncomeBalanceOnSave(legacyReceived, { ...legacyReceived, amount: 520 }), false);
+
+  // 6) Reverting cash income subtracts exact cents back to 0
+  const cashReverted = revertIncomeFromBalances(store, { ...cashIncome, ...cashApplied.meta });
+  assert.equal(cashReverted.reverted, true);
+  assert.equal(store.balances[0].amount, 0);
+});
+

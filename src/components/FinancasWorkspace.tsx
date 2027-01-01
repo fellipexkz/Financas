@@ -82,6 +82,12 @@ import {
   suggestRuleKeyword,
   upsertCategoryRule
 } from "../lib/categoryRules";
+import {
+  applyIncomeToBalances,
+  hasTrackedIncomeBalance,
+  revertIncomeFromBalances,
+  shouldApplyIncomeBalanceOnSave
+} from "../lib/incomeBalance";
 import { BrandMarkIcon } from "./BrandMarkIcon";
 import {
   mountFinancasApp,
@@ -275,6 +281,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
   const [signingOut, setSigningOut] = useState(false);
   const [fabOpen, setFabOpen] = useState(false);
   const [mobileAccountOpen, setMobileAccountOpen] = useState(false);
+  const [mobileTopbarHidden, setMobileTopbarHidden] = useState(false);
   const [sidebarManualPref, setSidebarManualPref] = useState<boolean | null>(() => readSavedSidebarCollapsed());
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => getInitialSidebarCollapsed());
 
@@ -444,7 +451,11 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
       upsertCategoryRule,
       removeCategoryRule,
       applyRulesToTransactions,
-      suggestRuleKeyword
+      suggestRuleKeyword,
+      hasTrackedIncomeBalance,
+      shouldApplyIncomeBalanceOnSave,
+      applyIncomeToBalances,
+      revertIncomeFromBalances
     };
 
     const cleanup = mountFinancasApp(bridge);
@@ -510,6 +521,60 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
     mql.addEventListener?.("change", onChange);
     return () => mql.removeEventListener?.("change", onChange);
   }, [sidebarManualPref]);
+
+  useEffect(() => {
+    const mobileQuery = window.matchMedia?.("(max-width: 820px)");
+    let lastY = window.scrollY || 0;
+    let rafId = 0;
+
+    const handleScroll = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        const currentY = Math.max(0, window.scrollY || 0);
+        if (!mobileQuery?.matches || fabOpen || mobileAccountOpen || currentY <= 48) {
+          setMobileTopbarHidden(false);
+          lastY = currentY;
+          return;
+        }
+        const delta = currentY - lastY;
+        if (delta > 8 && currentY > 72) {
+          setMobileTopbarHidden(true);
+          lastY = currentY;
+        } else if (delta < -8) {
+          setMobileTopbarHidden(false);
+          lastY = currentY;
+        }
+      });
+    };
+
+    const handleResize = () => {
+      if (!mobileQuery?.matches) setMobileTopbarHidden(false);
+    };
+
+    const handleNavReveal = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.("[data-page]")) {
+        setMobileTopbarHidden(false);
+      }
+    };
+
+    window.addEventListener("scroll", handleScroll, { passive: true });
+    mobileQuery?.addEventListener?.("change", handleResize);
+    document.addEventListener("click", handleNavReveal, true);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("scroll", handleScroll);
+      mobileQuery?.removeEventListener?.("change", handleResize);
+      document.removeEventListener("click", handleNavReveal, true);
+    };
+  }, [fabOpen, mobileAccountOpen]);
+
+  useEffect(() => {
+    if (fabOpen || mobileAccountOpen) {
+      setMobileTopbarHidden(false);
+    }
+  }, [fabOpen, mobileAccountOpen]);
 
   const handleToggleSidebar = () => {
     setSidebarCollapsed((prev) => {
@@ -740,7 +805,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
         <div className="sidebar-backdrop" id="sidebar-backdrop" aria-hidden="true"></div>
 
         <div className="workspace">
-          <header className="topbar">
+          <header className={`topbar${mobileTopbarHidden ? " is-scroll-hidden" : ""}`}>
             <div className="mobile-top-left">
               <button
                 type="button"
@@ -953,7 +1018,7 @@ export function FinancasWorkspace({ mode, user = null, onRequestLogin }: Props) 
             <div className="empty-inline">Carregando seus dados financeiros…</div>
           </main>
 
-          <nav className="mobile-bottom-nav" aria-label="Navegação inferior">
+          <nav className={`mobile-bottom-nav${mobileTopbarHidden ? " is-scroll-hidden" : ""}`} aria-label="Navegação inferior">
             <button type="button" className="mobile-nav-item active" data-page="overview" aria-label="Visão geral" title="Visão geral">
               <span className="material-symbols-outlined app-icon" aria-hidden="true">dashboard</span>
               <span className="mobile-nav-label">Visão geral</span>

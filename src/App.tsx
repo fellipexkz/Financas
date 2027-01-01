@@ -16,12 +16,20 @@ const FinancasWorkspace = lazy(() =>
 
 function ScreenFallback({ label }: { label: string }) {
   return (
-    <div className="auth-shell auth-shell-centered" role="status" aria-live="polite">
+    <div className="auth-shell auth-shell-centered auth-launch-screen" role="status" aria-live="polite">
       <div className="auth-loading">
-        <span className="brand-mark auth-loading-mark" aria-hidden="true">
-          <BrandMarkIcon className="brand-mark-svg" />
-        </span>
-        <p>{label}</p>
+        <div className="auth-launch-mark-wrap" aria-hidden="true">
+          <span className="auth-launch-halo" />
+          <span className="auth-launch-mark">
+            <BrandMarkIcon className="brand-mark-svg" />
+          </span>
+        </div>
+        <strong className="auth-launch-title">Finanças</strong>
+        <span className="auth-launch-subtitle">Controle Pessoal</span>
+        <div className="auth-launch-track" aria-hidden="true">
+          <span className="auth-launch-bar" />
+        </div>
+        <p className="auth-launch-label">{label}</p>
       </div>
     </div>
   );
@@ -51,9 +59,24 @@ function saveAccessMode(mode: "guest" | null) {
 
 function applySystemThemePreference() {
   const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
-  document.documentElement.dataset.theme = prefersDark ? "dark" : "light";
+  const theme = prefersDark ? "dark" : "light";
+  document.documentElement.dataset.theme = theme;
+  try {
+    window.localStorage.setItem("financas-theme-hint", theme);
+  } catch {
+    // Ignore storage errors
+  }
   const meta = document.querySelector<HTMLMetaElement>("meta[name='theme-color']");
-  if (meta) meta.content = prefersDark ? "#101715" : "#173837";
+  if (meta) meta.content = prefersDark ? "#101715" : "#f5f7f5";
+}
+
+function dismissBootSplash() {
+  const splash = document.getElementById("boot-splash");
+  if (!splash || splash.classList.contains("is-hidden")) return;
+  window.requestAnimationFrame(() => {
+    splash.classList.add("is-hidden");
+    window.setTimeout(() => splash.remove(), 340);
+  });
 }
 
 function AuthGate() {
@@ -70,6 +93,7 @@ function AuthGate() {
     if (!readSavedGuestMode()) {
       applySystemThemePreference();
     }
+    dismissBootSplash();
     prefersQuery?.addEventListener?.("change", onSchemeChange);
 
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {

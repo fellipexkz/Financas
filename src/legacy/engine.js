@@ -661,8 +661,11 @@ export function mountFinancasApp(cloudBridge) {
     const theme = data.theme === "system" ? (systemThemeQuery?.matches ? "dark" : "light") : data.theme === "dark" ? "dark" : "light";
     document.documentElement.dataset.theme = theme;
     document.documentElement.dataset.interfaceSize = ["standard", "enlarged", "large"].includes(data.interfaceSize) ? data.interfaceSize : "enlarged";
+    try {
+      window.localStorage.setItem("financas-theme-hint", theme);
+    } catch {}
     const meta = $("meta[name='theme-color']");
-    if (meta) meta.content = theme === "dark" ? "#101715" : "#173837";
+    if (meta) meta.content = theme === "dark" ? "#101715" : "#f5f7f5";
   }
 
   const onSystemThemeChange = () => { if (!disposed && appReady && data.theme === "system") { applyTheme(); render(); } };
@@ -3400,6 +3403,9 @@ export function mountFinancasApp(cloudBridge) {
         unlinkCardPurchaseFromInvoice(item);
         if (item.cardUsageAppliedCardId) cardsToSync.add(item.cardUsageAppliedCardId);
       }
+      if (typeof cloudBridge.revertIncomeFromBalances === "function") {
+        cloudBridge.revertIncomeFromBalances(data, item);
+      }
       for (const recId of transactionReceivableIds(item)) {
         if (recId) receivableIdsToRemove.add(recId);
       }
@@ -6043,6 +6049,7 @@ export function mountFinancasApp(cloudBridge) {
         <span class="txn-secondary-label" data-secondary-label></span>
         <div class="txn-secondary-chips" data-secondary-chips role="radiogroup"></div>
       </div>
+      <p class="income-balance-preview hidden" id="income-balance-preview" role="status" aria-live="polite"></p>
     </div>`;
     const renderSplitDebtorRow = (entry = { person: "", amountCents: 0, receivableId: "" }, index = 0, totalRows = 1) => `
       <div class="split-debtor-row" data-split-row data-split-receivable-id="${esc(entry.receivableId || "")}">
@@ -6295,9 +6302,60 @@ export function mountFinancasApp(cloudBridge) {
       statusSelect.innerHTML = wanted.map((option) => `<option value="${option.value}" ${option.value === current ? "selected" : ""}>${option.label}</option>`).join("");
       if (!wanted.some((option) => option.value === current)) statusSelect.value = wanted[0].value;
       statusSelect.disabled = !isIncome && method === "credit";
+      updateIncomeBalancePreview();
       updateCardPurchase();
       updateSplitUI();
     };
+    const updateIncomeBalancePreview = () => {
+      const previewEl = $("#income-balance-preview", modalRoot);
+      if (!previewEl) return;
+      const isIncome = typeSelect.value === "income";
+      const method = methodInput.value;
+      if (!isIncome || (method !== "pix" && method !== "cash")) {
+        previewEl.classList.add("hidden");
+        previewEl.textContent = "";
+        return;
+      }
+      const isReceived = (statusSelect.value || "received") === "received";
+      const isLegacyAlreadyReceived = Boolean(
+        record
+        && record.type === "income"
+        && String(record.status || "received") === "received"
+        && !(typeof cloudBridge.hasTrackedIncomeBalance === "function" && cloudBridge.hasTrackedIncomeBalance(record))
+      );
+      if (isLegacyAlreadyReceived && isReceived) {
+        previewEl.classList.add("hidden");
+        previewEl.textContent = "";
+        return;
+      }
+      if (!isReceived) {
+        previewEl.classList.remove("hidden");
+        previewEl.textContent = "Quando marcar como Recebido, o valor será somado automaticamente ao saldo.";
+        return;
+      }
+      if (method === "cash") {
+        previewEl.classList.remove("hidden");
+        previewEl.textContent = "O valor recebido será somado automaticamente ao saldo da Carteira.";
+        return;
+      }
+      const resolved = sourceSelect.value ? resolveAccountOrCard(sourceSelect.value) : null;
+      if (resolved?.bankAccountId) {
+        const account = data.bankAccounts.find((entry) => entry.id === resolved.bankAccountId);
+        const sameBankCount = account ? data.bankAccounts.filter((entry) => entry.bankId === account.bankId).length : 0;
+        const label = account ? `${bankName(account.bankId)}${sameBankCount > 1 && account.name ? ` · ${account.name}` : ""}` : (resolved.account || "conta");
+        previewEl.classList.remove("hidden");
+        previewEl.textContent = `O valor recebido será somado automaticamente ao saldo de ${label}.`;
+        return;
+      }
+      if (resolved?.bankId && data.bankAccounts.filter((entry) => entry.bankId === resolved.bankId).length === 1) {
+        previewEl.classList.remove("hidden");
+        previewEl.textContent = `O valor recebido será somado automaticamente ao saldo de ${bankName(resolved.bankId)}.`;
+        return;
+      }
+      previewEl.classList.add("hidden");
+      previewEl.textContent = "";
+    };
+    statusSelect.addEventListener("change", updateIncomeBalancePreview);
     updateCardPurchase = () => {
       const preview = $("#card-purchase-preview", modalRoot);
       const reconcileBox = $("#legacy-card-reconcile", modalRoot);
@@ -6384,6 +6442,7 @@ export function mountFinancasApp(cloudBridge) {
         chip.classList.toggle("is-active", active);
         chip.setAttribute("aria-checked", String(active));
       });
+      updateIncomeBalancePreview();
       updateCardPurchase();
     });
     allocationSelect.addEventListener("change", update);
@@ -7353,6 +7412,22 @@ export function mountFinancasApp(cloudBridge) {
     } else if (oldHasCardTracking) {
       unlinkCardPurchaseFromInvoice(old);
     }
+
+    let incomeBalanceResult = { applied: false, deltaCents: 0, target: null, meta: null };
+    let incomeBalanceReverted = { reverted: false, amountCents: 0, label: "" };
+    if (old && typeof cloudBridge.hasTrackedIncomeBalance === "function" && cloudBridge.hasTrackedIncomeBalance(old)) {
+      incomeBalanceReverted = cloudBridge.revertIncomeFromBalances(data, old);
+    }
+    const shouldApplyIncome = typeof cloudBridge.shouldApplyIncomeBalanceOnSave === "function"
+      ? cloudBridge.shouldApplyIncomeBalanceOnSave(old, item)
+      : false;
+    if (shouldApplyIncome && typeof cloudBridge.applyIncomeToBalances === "function") {
+      incomeBalanceResult = cloudBridge.applyIncomeToBalances(data, item, bankName);
+      if (incomeBalanceResult.applied && incomeBalanceResult.meta) {
+        Object.assign(item, incomeBalanceResult.meta);
+      }
+    }
+
     if (old) data.transactions = data.transactions.map((transaction) => transaction.id === old.id ? item : transaction);
     else data.transactions.push(item);
     if (oldHasCardTracking && !preserveCardBilling) syncCardUsage(old.cardUsageAppliedCardId);
@@ -7460,9 +7535,14 @@ export function mountFinancasApp(cloudBridge) {
     const cardDatesInvalid = Boolean(cardEffect?.card.closingDate && cardEffect?.card.dueDate && !cardInvoiceDatesValid(cardEffect.card));
     const cardNote = cardEffect?.cycle ? ` · fatura ${dateText(cardEffect.cycle.dueDate)}` : cardEffect ? cardDatesInvalid ? " · revisar datas da fatura" : " · fechamento e vencimento pendentes" : "";
     const unregisteredCard = item.type === "expense" && enteredKind === "credit" && source.bankId && !source.cardId;
-    const message = cardEffect?.cycle ? `Compra registrada · fatura vence ${dateText(cardEffect.cycle.dueDate)}${receivableNote}` : cardEffect ? cardDatesInvalid ? `Compra registrada e limite atualizado; revise as datas do cartão para definir a fatura${receivableNote}` : `Compra registrada; limite atualizado e fatura será vinculada quando as duas datas forem cadastradas${receivableNote}` : unregisteredCard ? "Compra registrada; cadastre o cartão para acompanhar limite e fatura" : old ? `Lançamento atualizado${receivableNote}` : `Lançamento adicionado${receivableNote}`;
+    const incomeBalanceNote = incomeBalanceResult.applied && incomeBalanceResult.target
+      ? ` · saldo ${incomeBalanceResult.target.label} atualizado (+${money(fromCents(incomeBalanceResult.deltaCents))})`
+      : incomeBalanceReverted.reverted
+        ? ` · saldo ${incomeBalanceReverted.label || "da conta"} estornado (-${money(fromCents(incomeBalanceReverted.amountCents))})`
+        : "";
+    const message = cardEffect?.cycle ? `Compra registrada · fatura vence ${dateText(cardEffect.cycle.dueDate)}${receivableNote}` : cardEffect ? cardDatesInvalid ? `Compra registrada e limite atualizado; revise as datas do cartão para definir a fatura${receivableNote}` : `Compra registrada; limite atualizado e fatura será vinculada quando as duas datas forem cadastradas${receivableNote}` : unregisteredCard ? "Compra registrada; cadastre o cartão para acompanhar limite e fatura" : old ? `Lançamento atualizado${receivableNote}${incomeBalanceNote}` : `Lançamento adicionado${receivableNote}${incomeBalanceNote}`;
     const budgetAlertNotice = item.type === "expense" ? consumeBudgetAlertEscalation(periodOf(item.date)) : null;
-    persist(message, { action: old ? "Atualizado" : "Adicionado", entity: item.type === "income" ? "Receita" : "Lançamento", name: item.description, detail: `${money(item.amount)} · ${item.account || "Sem conta"}${item.cardId ? ` · ${data.creditLimits.find((card) => card.id === item.cardId)?.cardName || "Cartão"}${item.invoiceDueDate ? ` · fatura vence ${dateText(item.invoiceDueDate)}` : ""}` : ""}${receivableNote} · ${item.type === "income" ? incomeKindLabel(item.incomeKind) : categoryLabel(item.category || "uncategorized")}${cardNote}` }, budgetAlertNotice ? { budgetAlertNotice } : {});
+    persist(message, { action: old ? "Atualizado" : "Adicionado", entity: item.type === "income" ? "Receita" : "Lançamento", name: item.description, detail: `${money(item.amount)} · ${item.account || "Sem conta"}${item.cardId ? ` · ${data.creditLimits.find((card) => card.id === item.cardId)?.cardName || "Cartão"}${item.invoiceDueDate ? ` · fatura vence ${dateText(item.invoiceDueDate)}` : ""}` : ""}${receivableNote}${incomeBalanceNote} · ${item.type === "income" ? incomeKindLabel(item.incomeKind) : categoryLabel(item.category || "uncategorized")}${cardNote}` }, budgetAlertNotice ? { budgetAlertNotice } : {});
   }
 
   function recordPayment(form) {
@@ -8603,12 +8683,16 @@ export function mountFinancasApp(cloudBridge) {
         if (recurring) recurring.skippedPeriods = [...new Set([...(recurring.skippedPeriods || []), item.recurringPeriod])];
       }
       if (item.cardUsageAppliedAmount != null) unlinkCardPurchaseFromInvoice(item);
+      const revertedIncome = typeof cloudBridge.revertIncomeFromBalances === "function"
+        ? cloudBridge.revertIncomeFromBalances(data, item)
+        : { reverted: false, amountCents: 0, label: "" };
       data.transactions = data.transactions.filter((transaction) => transaction.id !== recordId);
       if (item.cardUsageAppliedAmount != null) syncCardUsage(item.cardUsageAppliedCardId);
       const linkedIds = transactionReceivableIds(item);
       if (linkedIds.length) data.receivables = data.receivables.filter((receipt) => !linkedIds.includes(receipt.id) || receipt.paid);
       if (item.type === "expense") consumeBudgetAlertEscalation(periodOf(item.date));
-      persist("Lançamento excluído", { action: "Excluído", entity: item.type === "income" ? "Receita" : "Lançamento", name: item.description, detail: `${money(item.amount)} · ${item.account || "Sem conta"}${item.invoiceDueDate ? ` · fatura ${dateText(item.invoiceDueDate)}` : ""}` }); return;
+      const revertNote = revertedIncome.reverted ? ` · saldo ${revertedIncome.label || "da conta"} estornado (-${money(fromCents(revertedIncome.amountCents))})` : "";
+      persist(`Lançamento excluído${revertNote}`, { action: "Excluído", entity: item.type === "income" ? "Receita" : "Lançamento", name: item.description, detail: `${money(item.amount)} · ${item.account || "Sem conta"}${item.invoiceDueDate ? ` · fatura ${dateText(item.invoiceDueDate)}` : ""}${revertNote}` }); return;
     }
     if (action === "edit-payment") {
       const item = data.payments.find((payment) => payment.id === recordId);
